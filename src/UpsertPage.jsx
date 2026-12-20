@@ -12,6 +12,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import { useApp } from './store.jsx'
 import { api } from './api.js'
 import { dxForStar } from './dxStars.js'
+import { badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
 import {
   Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip,
 } from './components.jsx'
@@ -94,7 +95,7 @@ const EMPTY = {
   track_no: 1,
   version_int: 1056000,
   version_str: '1.56.00',
-  achievement: 0,
+  achievement: '',
   deluxscore: 0,
   score_rank: 0,
   is_clear: false,
@@ -158,7 +159,10 @@ export default function UpsertPage() {
   //   的校验错位。现在输入框直接读写 form.achievement。
   //   ★ 未填时返回 ''（输入框显示灰色 placeholder），不要显示成实打实的 0 —— 
   //     0 在语义上等于"本局失败"，会被误读成已填值。
-  const achvPct = form.achievement ? +(form.achievement / 10000).toFixed(4) : ''
+  // ★ null = 未填；0 = 合法 0%（伪清除），两者必须区分（SF-44）
+  const achvPct = form.achievement === '' || form.achievement == null
+    ? null
+    : +(Number(form.achievement) / 10000).toFixed(4)
   const setAchvPct = (v) => set('achievement')(v === '' ? '' : Math.round((Number(v) || 0) * 10000))
   const [simpleStars, setSimpleStars] = React.useState('any')       // 目标星级（any=不限）
   const [simpleCounts, setSimpleCounts] = React.useState(
@@ -168,18 +172,37 @@ export default function UpsertPage() {
   const [autoDerive, setAutoDerive] = React.useState(true)
   const [overwriteScores, setOverwriteScores] = React.useState(false)
   const [chartTitle, setChartTitle] = React.useState('')
+  const [chartStale, setChartStale] = React.useState(false)
+  const [judgePendingDerive, setJudgePendingDerive] = React.useState(false)
+  const [deriveNote, setDeriveNote] = React.useState('')
+  const [comboDirty, setComboDirty] = React.useState(false)
+  const [advDirty, setAdvDirty] = React.useState(
+    { score_rank: false, is_clear: false, deluxscore: false, max_combo: false })
+  const [confirmSnapshot, setConfirmSnapshot] = React.useState(null)
+  const deriveSeq = React.useRef(0)
+  const runLock = React.useRef(false)
+  const judgeDirtyRef = React.useRef(false)
+  const markAdvDirty = (field) => setAdvDirty((d) => (d[field] ? d : { ...d, [field]: true }))
+  const clearAdvDirty = (field) => setAdvDirty((d) => (d[field] ? { ...d, [field]: false } : d))
 
   // 歌曲或难度一变就取真实物量。查不到就保留手填值，不打断输入。
   React.useEffect(() => {
     const musicId = Number(form.music_id)
     const level = Number(form.music_level)
-    if (!musicId || musicId < 0) return undefined
+    if (!Number.isInteger(musicId) || musicId <= 0) {
+      setChartTitle('')
+      return undefined
+    }
+    if (confirm) return undefined
     let cancelled = false
     const timer = setTimeout(async () => {
       try {
         const out = await api.chartInfo({ music_id: musicId, level })
+        if (out?.ok === false) throw new Error(out?.message || '谱面物量查询失败')
         const notes = out?.result
-        if (cancelled || !notes?.counts) return
+        if (cancelled) return
+        if (!notes?.counts) throw new Error('谱面物量查询未返回物量')
+        setChartStale(false)
         setSimpleCounts(notes.counts)
         setChartTitle(notes.title || '')
         const total = Number(notes.total) || 0
@@ -190,7 +213,15 @@ export default function UpsertPage() {
             Perfect: 0, Great: 0, Good: 0, Miss: 0,
           }
         }
+        if (judgeDirtyRef.current) {
+          notify('info', '已切换谱面：之前手改的判定已被新谱面物量覆盖，请重新反推或分配判定')
+        }
+        judgeDirtyRef.current = false
         setJudge(nextJudge)
+        // 全 CP 只是占位：达成率非 101% 时提交前必须反推/分配/手改（MF-10）
+        setJudgePendingDerive(true)
+        setComboDirty(false)
+        clearAdvDirty('max_combo')
         setForm((f) => ({
           ...f,
           total_combo: total,
@@ -199,11 +230,15 @@ export default function UpsertPage() {
           total_sync: total,
         }))
       } catch {
-        if (!cancelled) setChartTitle('')
+        if (!cancelled) {
+          // 保留旧物量供手填接管，但明确标记过期并阻断提交（SF-51）
+          setChartTitle('')
+          setChartStale(true)
+        }
       }
     }, 400)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [form.music_id, form.music_level])
+  }, [form.music_id, form.music_level, confirm])
 
   // ★ 理论值约束（单向，达成率是唯一真源 —— 避免双向锁死）：
   //   达成率 ≥ 101  → 徽章强制 AP+ 并禁用（101 只可能是全 CP）
@@ -215,16 +250,31 @@ export default function UpsertPage() {
   React.useEffect(() => {
     if (achvPct >= 101) {
       setForm((f) => (f.combo_status === 4 ? f : { ...f, combo_status: 4 }))
-    } else if (form.combo_status === 4) {
+      setComboDirty(false)
+    } else if (achvPct != null && form.combo_status === 4) {
       // 降到 101 以下：AP+ 不再成立 → 回退
       setForm((f) => ({ ...f, combo_status: 0 }))
+      setComboDirty(false)
     }
   }, [achvPct])
 
   // 用户改徽章：选 AP+ 时补齐达成率 101（其余档位不动达成率）
   function onComboChange(v) {
+    setComboDirty(true)
     set('combo_status')(v)
     if (v === 4) setAchvPct(101)
+  }
+
+  function onJudgeChange(kind, box, value) {
+    judgeDirtyRef.current = true
+    setJudgePendingDerive(false)
+    setJudge((j) => ({ ...j, [kind]: { ...j[kind], [box]: value } }))
+  }
+
+  function onCountsChange(kind, value) {
+    setSimpleCounts((c) => ({ ...c, [kind]: value }))
+    // 手填物量接管：解除 chartInfo 失败的过期阻断（SF-51）
+    setChartStale(false)
   }
 
   const set = (k) => (v) => setForm((f) => ({ ...f, [k]: v }))
@@ -244,13 +294,22 @@ export default function UpsertPage() {
     sum + ['CriticalPerfect', 'Perfect', 'Great', 'Good', 'Miss']
       .reduce((s, key) => s + (Number(row?.[key]) || 0), 0)
   ), 0)
+  const missTotalNow = Object.values(judge).reduce((sum, row) => sum + (Number(row?.Miss) || 0), 0)
+  // 反推输入快照（每渲染刷新）：响应落地时与请求时快照比对，旧响应丢弃（MF-09）
+  const deriveInputRef = React.useRef('')
+  deriveInputRef.current = JSON.stringify(
+    [achvPct, countsNum, simpleStars, form.music_id, form.music_level])
 
   // 最大连击跟着当前判定总数自动填。全连档必须等于总数；
   // 没选徽章时也先填总数，避免字段一直停在 0。
   React.useEffect(() => {
-    const total = judgeTotalNow || totalNotes
-    if (total > 0 && Number(form.max_combo) !== total) set('max_combo')(total)
-  }, [judgeTotalNow, totalNotes])
+    if (achvPct === 0) return // 伪清除由联动置 0
+    const total = judgeTotalNow
+    if (total <= 0 || advDirty.max_combo) return
+    // 有 Miss 时最大连击不可能等于总数：自动填合法上限，允许用户再改小
+    const target = missTotalNow === 0 ? total : Math.max(0, total - missTotalNow)
+    if (Number(form.max_combo) !== target) set('max_combo')(target)
+  }, [judgeTotalNow, missTotalNow, advDirty.max_combo, achvPct, form.max_combo])
 
   // ★ 星级 → DX 分自动推导（选了星级就该算出 DX，用户不用管具体数值）
   //   星级 = dx / (3 × 总物量) 的分档，反推时取该档比例**下限**的 DX 分。
@@ -262,29 +321,38 @@ export default function UpsertPage() {
   //   否则会发出「100% 但 isClear=false、scoreRank=0」这种自相矛盾的报文
   //   （2026-10-26 实跑日志已证实该 bug）。
   React.useEffect(() => {
-    if (achvPct === '' || !Number.isFinite(achvPct)) return
+    if (achvPct == null || !Number.isFinite(achvPct)) return
     const clear = achvPct === 0
     setForm((f) => ({
       ...f,
-      score_rank: rankFromAchievement(achvPct),
-      is_clear: achvPct >= 80,
-      // 伪清除：评级/连击/DX 分全部归零
+      // 高级选项手改值不被联动覆盖（SF-52）；伪清除是显式重置，无条件归零
+      score_rank: clear ? 0 : (advDirty.score_rank ? f.score_rank : rankFromAchievement(achvPct)),
+      is_clear: clear ? false : (advDirty.is_clear ? f.is_clear : achvPct >= 80),
       combo_status: clear ? 0 : f.combo_status,
       max_combo: clear ? 0 : f.max_combo,
       deluxscore: clear ? 0
-        : (simpleStars !== 'any' ? dxFromStars : (f.deluxscore || dxFromStars)),
+        : (advDirty.deluxscore ? f.deluxscore
+          : (simpleStars !== 'any' ? dxFromStars : (f.deluxscore || dxFromStars))),
     }))
-    if (clear && totalNotes > 0) {
-      // 判定矩阵全部置 Miss（每类 Miss = 该类物量，总数守恒）
-      setJudge((j) => Object.fromEntries(Object.entries(j).map(([name, row]) => [
-        name,
-        { ...row, CriticalPerfect: 0, Perfect: 0, Great: 0, Good: 0, Miss: countsNum[name] },
-      ])))
+    if (clear) {
+      setAdvDirty((d) => (d.score_rank || d.is_clear || d.deluxscore || d.max_combo
+        ? { score_rank: false, is_clear: false, deluxscore: false, max_combo: false } : d))
+      setComboDirty(false)
+      if (totalNotes > 0) {
+        // 判定矩阵全部置 Miss（每类 Miss = 该类物量，总数守恒）
+        setJudge((j) => Object.fromEntries(Object.entries(j).map(([name, row]) => [
+          name,
+          { ...row, CriticalPerfect: 0, Perfect: 0, Great: 0, Good: 0, Miss: countsNum[name] },
+        ])))
+        judgeDirtyRef.current = false
+        setJudgePendingDerive(false)
+      }
     }
-  }, [achvPct, totalNotes, simpleStars])
+  }, [achvPct, totalNotes, simpleStars, advDirty])
 
   function deriveBlockReason(pct) {
-    if (!Number.isFinite(pct) || pct <= 0 || pct > 101) return '达成率请填 0 ~ 101 之间的百分比'
+    if (pct == null) return '达成率未填'
+    if (!Number.isFinite(pct) || pct < 0 || pct > 101) return '达成率请填 0 ~ 101 之间的百分比'
     const maxPct = countsNum.break > 0 ? 101 : 100
     if (pct > maxPct) {
       return countsNum.break > 0
@@ -296,10 +364,22 @@ export default function UpsertPage() {
   }
 
   async function deriveDistribution({ silent = false } = {}) {
+    if (!session?.logged_in) {
+      if (!silent) notify('error', '只读预览不能反推判定，请先登录')
+      return
+    }
+    if (confirm) return
     const pct = achvPct
+    if (pct == null) {
+      if (!silent) notify('error', '达成率未填')
+      return
+    }
     // 伪清除（达成率 0）不需要求解器：全 Miss 的判定矩阵已由联动直接置好，
     // 打 target=0 进求解器既浪费也没有可靠解
-    if (Number(pct) === 0) return
+    if (pct === 0) {
+      if (!silent) notify('info', '0% 伪清除不需要反推：判定已置为全 Miss')
+      return
+    }
     const reason = deriveBlockReason(pct)
     if (reason) {
       if (!silent) notify('error', reason)
@@ -309,6 +389,8 @@ export default function UpsertPage() {
     //   （选 4 星 = 要求解里 DX ≥ 0.94×3N，反推排序时优先贴近）
     let targetDx = null
     if (simpleStars !== 'any') targetDx = dxForStar(simpleStars, totalNotes)
+    const seq = ++deriveSeq.current
+    const snapshot = deriveInputRef.current
     setDeriving(true)
     try {
       const out = await act(
@@ -323,13 +405,28 @@ export default function UpsertPage() {
           }),
         { refresh: false },
       )
+      // 序号/快照守卫：输入已变或已有更新请求时丢弃旧响应（MF-09）
+      if (seq !== deriveSeq.current || snapshot !== deriveInputRef.current) return
+      if (out?.ok === false) throw new Error(out?.message || '反推失败')
       if (out?.result) {
         setDeriveResult(out.result)
         const best = out.result.rows?.[0]
-        if (best) applyDerived(best)
+        if (best) {
+          const written = applyDerived(best, out.result.target_pct ?? pct)
+          if (!written) {
+            setDeriveNote('反推结果判定矩阵异常，未写入表单，请重试或手动分配判定')
+            if (!silent) notify('error', '反推结果判定矩阵异常，未写入表单')
+          }
+        } else {
+          setDeriveNote('反推未返回可用判定组合，请调整达成率/物量后重试')
+          if (!silent) notify('error', '反推未返回可用判定组合')
+        }
       }
+    } catch (e) {
+      setDeriveNote(`反推失败：${e?.message || '未知错误'}`)
+      if (!silent) notify('error', e?.message || '判定反推失败')
     } finally {
-      setDeriving(false)
+      if (seq === deriveSeq.current) setDeriving(false)
     }
   }
 
@@ -337,54 +434,87 @@ export default function UpsertPage() {
   const deriveRef = React.useRef(deriveDistribution)
   deriveRef.current = deriveDistribution
   React.useEffect(() => {
-    if (!autoDerive) return undefined
+    if (!autoDerive || confirm || !session?.logged_in) return undefined
+    if (achvPct == null || achvPct === 0) return undefined
     if (deriveBlockReason(achvPct)) return undefined
     const timer = setTimeout(() => { deriveRef.current({ silent: true }) }, 600)
     return () => clearTimeout(timer)
-  }, [autoDerive, achvPct, totalNotes, simpleStars, form.music_id, form.music_level])
+  }, [autoDerive, confirm, session?.logged_in, achvPct, totalNotes, simpleStars, form.music_id, form.music_level])
 
   // 把反推结果（汇总判定 + 矩阵）写进表单 judge / form
-  function applyDerived(row) {
-    const m = row.judge_matrix
+  function applyDerived(row, targetPct) {
+    const m = row?.judge_matrix
+    const kinds = ['tap', 'hold', 'slide', 'touch', 'break']
+    const boxes = ['CriticalPerfect', 'Perfect', 'Great', 'Good', 'Miss']
+    // 矩阵形状守卫：畸形响应不写表单（SF-46）
+    if (!m || kinds.some((kind) => !m[kind] || boxes.some((box) => (
+      !Number.isInteger(m[kind][box]) || m[kind][box] < 0)))) {
+      return false
+    }
     const toUi = (o) => ({
       CriticalPerfect: o.CriticalPerfect, Perfect: o.Perfect, Great: o.Great,
       Good: o.Good, Miss: o.Miss,
     })
+    // ★ 达成率用后端给的「推荐值」= 最接近目标的那个值（不是区间中值 ——
+    //   中值会把 100.6 的目标算成 99.83，看起来像算错了）。
+    //   老响应没有 achievement_pct 字段时用本次响应/请求的 target 夹进区间，
+    //   不读 stale 的 deriveResult state（SF-45）。
+    let achv
+    if (row.achievement_pct != null) {
+      achv = Number(row.achievement_pct)
+    } else {
+      const lo = Number(row.achievement_min_pct)
+      const hi = Number(row.achievement_max_pct)
+      const target = Number(targetPct)
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || !Number.isFinite(target)) return false
+      achv = Math.min(Math.max(target, lo), hi)
+    }
+    if (!Number.isFinite(achv) || achv < 0 || achv > 101) return false
+    const dx = Number(row.dx ?? row.dx_min ?? 0)
+    if (!Number.isFinite(dx) || dx < 0) return false
+    // ★ 从判定矩阵推导徽章（与 validateForm/共享校验同口径）：
+    //   FC=无 Miss；FC+=再无 Good；AP=再无 Great；AP+=全 CP（达成率必为 101）
+    const sumBox = (box) => kinds.reduce((sum, kind) => sum + m[kind][box], 0)
+    const missTotal = sumBox('Miss')
+    const noMiss = missTotal === 0
+    const noGood = sumBox('Good') === 0
+    const noGreat = sumBox('Great') === 0
+    const allCP = sumBox('Perfect') === 0 && noGreat && noGood && noMiss
+    let combo = 0
+    if (noMiss) combo = 1
+    if (noMiss && noGood) combo = 2
+    if (noMiss && noGood && noGreat) combo = 3
+    // AP+ 须全 CP 且达成率 101%：无绝赞谱面全 CP 只有 100%，仍为 AP
+    if (allCP && achv > 100) combo = 4
+    const judgeTotal = boxes.reduce((sum, box) => sum + sumBox(box), 0)
     setJudge({
       tap: toUi(m.tap), hold: toUi(m.hold), slide: toUi(m.slide),
       touch: toUi(m.touch), break: toUi(m.break),
     })
-    // ★ 达成率用后端给的「推荐值」= 最接近目标的那个值（不是区间中值 ——
-    //   中值会把 100.6 的目标算成 99.83，看起来像算错了）。
-    //   老响应没有 achievement_pct 字段时退回"目标夹进区间"的算法。
-    const achv = row.achievement_pct != null
-      ? row.achievement_pct
-      : Math.min(Math.max(Number(deriveResult?.target_pct ?? 0),
-          row.achievement_min_pct), row.achievement_max_pct)
-    // ★ 从判定矩阵推导徽章：
-    //   无 Miss 且无 Good → 至少 FC；绝赞全 CP → AP；整曲无 Great → AP
-    //   绝赞全 CP（无论其他）→ AP+（用户定义，优先级最高）
-    const noMiss = m.tap.Miss + m.hold.Miss + m.slide.Miss + m.touch.Miss + m.break.Miss === 0
-    const noGood = m.tap.Good + m.hold.Good + m.slide.Good + m.touch.Good + m.break.Good === 0
-    const noGreat = noGood && m.tap.Great + m.hold.Great + m.slide.Great + m.touch.Great + m.break.Great === 0
-    const breakAllCP = m.break.CriticalPerfect === countsNum.break && countsNum.break > 0
-    let combo = 0
-    if (noMiss) combo = 1                                   // FC
-    if (noMiss && noGood) combo = 2                         // FC+（FC 且无 Good）
-    if (noMiss && noGood && noGreat) combo = 3              // AP（无 Great 以下）
-    if (noMiss && noGood && noGreat && breakAllCP) combo = 4 // AP+（绝赞全 CP）
+    judgeDirtyRef.current = false
+    setJudgePendingDerive(false)
+    clearAdvDirty('max_combo')
+    const preserved = []
+    if (comboDirty) preserved.push('通关徽章')
+    if (advDirty.score_rank) preserved.push('scoreRank')
+    if (advDirty.is_clear) preserved.push('isClear')
+    if (advDirty.deluxscore) preserved.push('DX 分')
+    setDeriveNote(preserved.length
+      ? `反推已更新判定；${preserved.join('、')}保留你的手动选择，请核对与判定的一致性`
+      : '')
     setForm((f) => ({
       ...f,
       achievement: Math.round(achv * 10000),
-      deluxscore: row.dx ?? row.dx_min ?? 0,
-      score_rank: deriveRank(achv),
-      is_clear: achv >= 80,
-      max_combo: Object.values(m).reduce((sum, row) => sum + Object.values(row).reduce((a, b) => a + b, 0), 0),
-      // ★ 徽章语义随反推结果推导（反推即"这局怎么打的"），覆盖用户之前的选择 ——
-      //   用户之后仍可在下拉里改
-      combo_status: combo,
-      sync_status: 0,          // 单人默认 = 0（用户实测校准）
+      deluxscore: advDirty.deluxscore ? f.deluxscore : dx,
+      score_rank: advDirty.score_rank ? f.score_rank : deriveRank(achv),
+      is_clear: advDirty.is_clear ? f.is_clear : achv >= 80,
+      // 有 Miss 时最大连击填合法上限（总数-Miss），不再无条件填总数
+      max_combo: missTotal === 0 ? judgeTotal : Math.max(0, judgeTotal - missTotal),
+      // 用户手改过徽章则保留（校验会拦矛盾组合），否则按矩阵推导；
+      // sync_status 是双人徽章，反推不重置（SF-47）
+      combo_status: comboDirty ? f.combo_status : combo,
     }))
+    return true
   }
 
   // 从达成率反推评级档（协议映射）
@@ -422,13 +552,22 @@ export default function UpsertPage() {
   //   服务端硬约束：判定总数必须 == totalCombo，否则被当作异常成绩。
   //   这里按「普通音符 CP → 绝赞 CP」的顺序分配，失分优先落在 Great/Good/Miss。
   function autoFillJudges({ silent = false } = {}) {
+    if (confirm) return
     const total = totalNotes || Number(form.total_combo) || 0
     if (total <= 0) {
       if (!silent) notify('error', '总物量还没取到，填好歌曲和难度后再分配')
       return
     }
-    const achv = achvPct === '' ? 0 : achvPct
+    if (achvPct == null) {
+      if (!silent) notify('error', '先填达成率再分配判定')
+      return
+    }
+    const achv = achvPct
     const combo = Number(form.combo_status) || 0
+    if (combo === 3 && achv < 99) {
+      if (!silent) notify('error', '通关徽章为 AP 但达成率低于 99% —— 先改徽章或达成率再分配')
+      return
+    }
 
     // 各类型音符占比（用物量输入，没有就按典型比例）
     const base = totalNotes > 0
@@ -442,9 +581,11 @@ export default function UpsertPage() {
       touch: Math.round(total * base.touch / baseSum),
       break: Math.round(total * base.break / baseSum),
     }
-    // 补齐舍入误差（都塞给 tap）
+    // 补齐舍入误差：钳制非负后把差额加到最大的一类，保证总数守恒且无负数
+    for (const k of Object.keys(alloc)) alloc[k] = Math.max(0, alloc[k])
     const allocated = alloc.tap + alloc.hold + alloc.slide + alloc.touch + alloc.break
-    alloc.tap += total - allocated
+    const biggest = Object.keys(alloc).reduce((a, b) => (alloc[b] > alloc[a] ? b : a), 'tap')
+    alloc[biggest] = Math.max(0, alloc[biggest] + total - allocated)
 
     // 判定分配策略（按徽章档位）
     //   0=无 → 按达成率估算失分；1=FC → 无 Miss；2=FC+ → 无 Miss/Good
@@ -452,14 +593,17 @@ export default function UpsertPage() {
     const empty = () => ({ CriticalPerfect: 0, Perfect: 0, Great: 0, Good: 0, Miss: 0 })
     const next = { tap: empty(), hold: empty(), slide: empty(), touch: empty(), break: empty() }
 
-    if (combo === 4) {
+    if (achv === 0) {
+      // 伪清除：全 Miss（与联动同口径，fill 不得覆盖成全 Great）
+      for (const k of Object.keys(alloc)) next[k].Miss = alloc[k]
+    } else if (combo === 4) {
       // AP+：全部 CP
       for (const k of Object.keys(alloc)) next[k].CriticalPerfect = alloc[k]
     } else if (combo === 3) {
       // AP：无 Great 以下，CP/P 混搭（按达成率给 CP 比例）
       for (const k of Object.keys(alloc)) {
         const n = alloc[k]
-        const cp = Math.round(n * Math.min(1, (achv - 99) / 2 + 0.5))
+        const cp = Math.round(n * Math.max(0, Math.min(1, (achv - 99) / 2 + 0.5)))
         next[k].CriticalPerfect = Math.min(cp, n)
         next[k].Perfect = n - next[k].CriticalPerfect
       }
@@ -483,35 +627,46 @@ export default function UpsertPage() {
     }
 
     setJudge(next)
+    judgeDirtyRef.current = false
+    setJudgePendingDerive(false)
+    clearAdvDirty('max_combo')
+    const missTotal = Object.values(next).reduce((sum, row) => sum + row.Miss, 0)
     set('total_combo')(total)
-    set('max_combo')(total)
+    set('max_combo')(missTotal === 0 ? total : Math.max(0, total - missTotal))
     if (!silent) notify('success', `已按物量 ${total} 分配判定（徽章档 ${combo}，达成率 ${achv}%）`)
   }
 
   const fillRef = React.useRef(autoFillJudges)
   fillRef.current = autoFillJudges
   React.useEffect(() => {
-    if (!autoDerive || totalNotes <= 0 || achvPct === '') return undefined
+    // derive 与 fill 二选一：autoDerive 开时只跑 derive，fill 只作关闭时的回退（MF-09）
+    if (autoDerive || confirm || totalNotes <= 0 || achvPct == null || achvPct === 0) return undefined
     const timer = setTimeout(() => { fillRef.current({ silent: true }) }, 700)
     return () => clearTimeout(timer)
-  }, [autoDerive, totalNotes, achvPct, form.combo_status])
+  }, [autoDerive, confirm, totalNotes, achvPct, form.combo_status])
 
   // ★ 提交前的字段校验（与服务端 validate_play 同源规则，做即时反馈）
   //   返回错误字符串数组，空数组 = 通过
   function validateForm() {
     const errs = []
-    const achv = Number(form.achievement) || 0            // 内部已是 ×10000 的整数
-    // ★ 未填（0）= 必填项缺失，不是"0% 成绩"
-    if (achv === 0) {
-      errs.push('达成率未填 —— 这是必填项（0 表示本局失败，请显式填写或留空后不提交）')
-    } else if (achv < 0 || achv > 1010000) {
+    const achv = form.achievement === '' || form.achievement == null
+      ? null : Number(form.achievement)
+    if (achv == null) {
+      errs.push('达成率未填 —— 这是必填项（0% 是合法的伪清除成绩，请显式填 0）')
+    } else if (!Number.isInteger(achv) || achv < 0 || achv > 1010000) {
       errs.push(`达成率 ${(achv / 10000).toFixed(4)}% 超出范围 0~101%（101% 是理论值上限）`)
     }
     if (Number(form.deluxscore) < 0) errs.push('DX 分不能为负')
+    if (chartStale) {
+      errs.push('谱面物量未取到（当前为旧/手填值）—— 修正歌曲/难度或手动填写物量后再提交')
+    }
+    if (judgePendingDerive && achv != null && achv !== 1010000) {
+      errs.push('判定待反推：切歌后判定为全 CP 占位 —— 先反推/自动分配或手动修正判定再提交')
+    }
 
     const combo = Number(form.combo_status) || 0
     if (combo === 3 || combo === 4) {
-      if (achv < 990000) {
+      if (achv != null && achv < 990000) {
         errs.push(`通关徽章选了 AP/AP+，但达成率只有 ${(achv / 10000).toFixed(4)}% —— 需 ≥ 99%（无 Great 以下才可能 AP）`)
       }
       if (combo === 4 && achv !== 1010000) {
@@ -519,65 +674,174 @@ export default function UpsertPage() {
       }
     }
 
-    // 判定矩阵：不能有负数；总数应与 totalCombo 一致
+    // 判定矩阵：整数、非负、总数守恒
     let judgeTotal = 0
+    let missTotal = 0
+    let nonCpTotal = 0
     for (const [jtype, boxes] of Object.entries(judge)) {
       for (const [box, n] of Object.entries(boxes)) {
-        const v = Number(n) || 0
+        if (n === '' || n == null) {
+          errs.push(`判定 ${jtype}.${box} 不能为空`)
+          continue
+        }
+        const v = Number(n)
+        if (!Number.isFinite(v) || !Number.isInteger(v)) {
+          errs.push(`判定 ${jtype}.${box} 必须是整数`)
+          continue
+        }
         if (v < 0) errs.push(`判定 ${jtype}.${box} 不能为负`)
         judgeTotal += v
+        if (box === 'Miss') missTotal += v
+        if (box !== 'CriticalPerfect') nonCpTotal += v
       }
     }
     if (judgeTotal === 0) {
       errs.push('判定明细全为 0 —— 至少给每类 note 一个判定，否则服务端视为异常成绩')
     }
-    // ★ 判定总数必须等于 totalCombo（协议硬约束，服务端会校验）
+    // 计数/ID 字段整数校验（SF-50）
+    for (const key of ['music_id', 'music_level', 'track_no', 'version_int', 'deluxscore',
+      'score_rank', 'max_combo', 'total_combo', 'max_sync', 'total_sync', 'fast_count',
+      'late_count', 'category_index', 'music_index', 'extra_flag', 'play_credit',
+      'use_ticket_id', 'play_mode', 'user_play_count_gain', 'music_play_count_gain',
+      'map_distance_gain', 'character_exp_gain']) {
+      const raw = form[key]
+      if (raw === '' || raw == null || !Number.isInteger(Number(raw))) {
+        errs.push(`${key} 必须是整数`)
+      }
+    }
+    if (!Number.isInteger(Number(form.music_id)) || Number(form.music_id) <= 0) {
+      errs.push('music_id 必须是大于 0 的整数')
+    }
+    for (const [kind, n] of Object.entries(simpleCounts)) {
+      if (n === '' || n == null || !Number.isInteger(Number(n)) || Number(n) < 0) {
+        errs.push(`物量 ${kind} 必须是非负整数`)
+      }
+    }
+    const sync = Number(form.sync_status)
+    if (![0, 1, 2, 3, 4, 5].includes(sync)) errs.push('sync_status 取值非法')
+
+    // ★ 判定总数必须等于 totalCombo（协议硬约束，服务端会校验）；
+    //   totalCombo 清空/为 0 不得绕过（SF-49）
     const totalCombo = Number(form.total_combo) || 0
-    if (judgeTotal > 0 && totalCombo > 0 && judgeTotal !== totalCombo) {
+    if (totalCombo <= 0) {
+      errs.push('总物量未填或为 0 —— 判定总数校验需要有效总物量')
+    } else if (judgeTotal > 0 && judgeTotal !== totalCombo) {
       errs.push(
         `判定明细总数 ${judgeTotal} ≠ 总物量 ${totalCombo}`
         + ' —— 两者必须相等。点「按物量自动分配判定」可一键补齐。')
     }
-    // ★ FC/AP 与 maxCombo 的一致性
-    const combo2 = Number(form.combo_status) || 0
+
+    // ★ max_combo 独立校验（MF-10）：不再无条件强制等于判定总数
     const maxCombo = Number(form.max_combo) || 0
-    if (combo2 >= 1 && judgeTotal > 0 && maxCombo !== judgeTotal) {
-      errs.push(`选了 FC/AP 档但最大连击 ${maxCombo} ≠ 判定总数 ${judgeTotal} —— 全连时两者必须相等`)
+    if (totalCombo > 0) {
+      if (maxCombo < 0 || maxCombo > totalCombo) {
+        errs.push(`最大连击 ${maxCombo} 超出范围 0~${totalCombo}`)
+      } else if (missTotal > 0 && maxCombo >= totalCombo) {
+        errs.push(`判定含 ${missTotal} 个 Miss，但最大连击 ${maxCombo} 等于总物量 ${totalCombo} —— 有 Miss 时最大连击必须小于总物量`)
+      } else if (missTotal > 0 && maxCombo > totalCombo - missTotal) {
+        errs.push(`判定含 ${missTotal} 个 Miss，最大连击 ${maxCombo} 不可能超过 ${totalCombo - missTotal}`)
+      } else if (missTotal === 0 && judgeTotal > 0 && maxCombo !== totalCombo) {
+        errs.push(`判定无 Miss，但最大连击 ${maxCombo} ≠ 总物量 ${totalCombo} —— 无 Miss 时两者必须相等`)
+      }
     }
+
+    // 0% 伪清除：判定必须全 Miss 且开启覆盖模式（SF-44）
+    if (achv === 0) {
+      if (judgeTotal > 0 && missTotal !== judgeTotal) {
+        errs.push('达成率为 0% 时判定必须全为 Miss —— 点「一键伪清除」可自动置位')
+      }
+      if (!overwriteScores) {
+        errs.push('0% 伪清除需要开启「覆盖模式」，否则低于已有成绩的上传会被服务端忽略')
+      }
+    }
+    if (achv != null && achv > 0 && judgeTotal > 0 && missTotal === judgeTotal) {
+      errs.push('判定全为 Miss 但达成率大于 0% —— 两者矛盾')
+    }
+    if (achv != null && achv < 1000000 && judgeTotal > 0 && nonCpTotal === 0) {
+      errs.push('判定全为 CriticalPerfect 但达成率低于 100% —— 两者矛盾，请反推或修正判定')
+    }
+
+    // 共享语义校验（C1 scoreValidate.js）：徽章↔判定、达成率↔判定一致性
+    const sharedInput = {
+      form,
+      judge,
+      counts: countsNum,
+      combo_status: combo,
+      comboStatus: combo,
+      sync_status: sync,
+      syncStatus: sync,
+      achievement: form.achievement,
+      achievementPct: achvPct,
+      judgeTotal,
+      totalCombo,
+      maxCombo,
+      missTotal,
+      totalNotes,
+    }
+    const badgeErrs = badgeJudgeErrors(sharedInput)
+    if (Array.isArray(badgeErrs)) errs.push(...badgeErrs)
+    const achvErrs = achievementJudgeErrors(sharedInput)
+    if (Array.isArray(achvErrs)) errs.push(...achvErrs)
     return errs
   }
 
-  async function run(send) {
-    // ★ 前端先拦：字段非法直接报错，不发请求
-    const errs = validateForm()
-    if (errs.length) {
-      notify('error', '校验未通过：' + errs.join('；'))
-      return
-    }
-    let extraData = null
-    if (extra.trim()) {
-      try {
-        extraData = JSON.parse(extra)
-      } catch (e) {
-        notify('error', 'extra_data 不是合法 JSON：' + e.message)
+  function openConfirm() {
+    // 打开确认时冻结快照：确认期间 auto effect 已暂停，提交只用快照（SF-54）
+    setConfirmSnapshot({
+      form: { ...form },
+      judge: JSON.parse(JSON.stringify(judge)),
+      extra,
+      verify,
+      overwriteScores,
+      play: buildPlay(),
+    })
+    setConfirm(true)
+  }
+
+  async function run(send, snapshot = null) {
+    if (runLock.current) return
+    runLock.current = true
+    try {
+      // ★ 前端先拦：字段非法直接报错，不发请求
+      const errs = validateForm()
+      if (errs.length) {
+        notify('error', '校验未通过：' + errs.join('；'))
         return
       }
+      const extraText = snapshot ? snapshot.extra : extra
+      let extraData = null
+      if (extraText.trim()) {
+        try {
+          extraData = JSON.parse(extraText)
+        } catch (e) {
+          notify('error', 'extra_data 不是合法 JSON：' + e.message)
+          return
+        }
+      }
+      const out = await act(
+        () =>
+          api.upsert({
+            play: snapshot ? snapshot.play : buildPlay(),
+            extra_data: extraData,
+            confirm: send,
+            verify_landing: snapshot ? snapshot.verify : verify,
+            overwrite_scores: snapshot ? snapshot.overwriteScores : overwriteScores,
+            cooldown_sec: cooldown === '' ? null : Number(cooldown),
+          }),
+        {
+          successText: send ? '已真实上传（不可撤销）' : '预检完成：未发包',
+        },
+      )
+      // C1 的 api 层对 200+ok:false 抛错，act 抛错路径不会弹成功 toast；
+      // 这里再防御一层：ok===false 不写成功结果（suspicious-6）
+      if (out?.ok === false) {
+        notify('error', out?.message || '上传被服务端拒绝')
+        return
+      }
+      if (out) setResult(out)
+    } finally {
+      runLock.current = false
     }
-    const out = await act(
-      () =>
-        api.upsert({
-          play: buildPlay(),
-          extra_data: extraData,
-          confirm: send,
-          verify_landing: verify,
-          overwrite_scores: overwriteScores,
-          cooldown_sec: cooldown === '' ? null : Number(cooldown),
-        }),
-      {
-        successText: send ? '已真实上传（不可撤销）' : '预检完成：未发包',
-      },
-    )
-    if (out) setResult(out)
   }
 
   // 未登录 = 只读预览模式：页面照常渲染，提交类按钮禁用
@@ -586,12 +850,23 @@ export default function UpsertPage() {
   // ★ 实时校验（渲染期计算，输入即反馈）
   const formErrors = validateForm()
 
+  // 确认框展示与提交同源于打开时冻结的快照（SF-54）
+  const confirmView = confirmSnapshot ?? { form, judge, extra, verify, overwriteScores }
+  const confirmJudgeTotal = Object.values(confirmView.judge || {}).reduce(
+    (sum, row) => sum + Object.values(row).reduce((a, n) => a + (Number(n) || 0), 0), 0)
+
   return (
     <Box>
       <NeedLogin
         title="成绩上传"
         desc="向舞萌DX 服务器上传一局完整的结算数据 —— 表单里填好曲目、成绩与判定明细，先「预检」构造报文确认无误，再「真实上传」写入。支持 extra_data 塞入任意节点。"
       />
+      {chartStale && (
+        <Alert severity="warning" sx={{ mb: 2, borderRadius: '12px' }}>
+          谱面物量未取到：当前物量/判定为旧值或手填值，与所选歌曲/难度可能不匹配。
+          修正歌曲/难度重新取数，或手动填写物量接管后才能上传。
+        </Alert>
+      )}
 
       <Section
         title="上传一局成绩"
@@ -629,7 +904,7 @@ export default function UpsertPage() {
         <Typography variant="subtitle2" sx={{ mb: 1, color: 'primary.main' }}>目标成绩</Typography>
         <Grid container spacing={1.5} alignItems="center">
           <Grid item xs={12} sm={6} lg={3}>
-            <NumField label="达成率 (%)" value={achvPct} onChange={setAchvPct}
+            <NumField label="达成率 (%)" value={achvPct ?? ''} onChange={setAchvPct}
               placeholder="如 99.5123"
               hint="结算画面上的百分比，如 99 或 100.5。满分 101（有绝赞的谱面）。改到 101 会自动锁定通关徽章为 AP+。"
               inputProps={{ step: 0.0001 }} />
@@ -696,7 +971,7 @@ export default function UpsertPage() {
           <Typography variant="body2" color="text.secondary">
             将获得评级：
           </Typography>
-          {achvPct === '' ? (
+          {achvPct == null ? (
             <Typography variant="body2" color="text.disabled">填达成率后自动显示</Typography>
           ) : (
             <>
@@ -735,7 +1010,7 @@ export default function UpsertPage() {
           </Button>
           <Button variant="contained" color="error" startIcon={<CloudUploadIcon />}
             disabled={busy || readOnly || formErrors.length > 0}
-            onClick={() => setConfirm(true)}>
+            onClick={openConfirm}>
             真实上传
           </Button>
           <Toggle label="上传后落库回查" checked={verify} onChange={setVerify}
@@ -829,24 +1104,24 @@ export default function UpsertPage() {
           <Grid container spacing={1.5} sx={{ mb: 1.75 }}>
             <Grid item xs={6} sm={3} lg={2}>
               <NumField label="TAP 数" value={simpleCounts.tap}
-                onChange={(v) => setSimpleCounts((c) => ({ ...c, tap: v }))} />
+                onChange={(v) => onCountsChange('tap', v)} />
             </Grid>
             <Grid item xs={6} sm={3} lg={2}>
               <NumField label="HOLD 数" value={simpleCounts.hold}
-                onChange={(v) => setSimpleCounts((c) => ({ ...c, hold: v }))} />
+                onChange={(v) => onCountsChange('hold', v)} />
             </Grid>
             <Grid item xs={6} sm={3} lg={2}>
               <NumField label="SLIDE 数" value={simpleCounts.slide}
-                onChange={(v) => setSimpleCounts((c) => ({ ...c, slide: v }))} />
+                onChange={(v) => onCountsChange('slide', v)} />
             </Grid>
             <Grid item xs={6} sm={3} lg={2}>
               <NumField label="TOUCH 数" value={simpleCounts.touch}
                 hint="只有 DX 谱（musicId ≥ 10000）才有 Touch。标准谱填 0。"
-                onChange={(v) => setSimpleCounts((c) => ({ ...c, touch: v }))} />
+                onChange={(v) => onCountsChange('touch', v)} />
             </Grid>
             <Grid item xs={6} sm={3} lg={2}>
               <NumField label="绝赞数" value={simpleCounts.break}
-                onChange={(v) => setSimpleCounts((c) => ({ ...c, break: v }))} />
+                onChange={(v) => onCountsChange('break', v)} />
             </Grid>
             <Grid item xs={12} sm={6} lg={3}>
               <Typography variant="caption" color="text.disabled" sx={{ display: 'block', pt: 1 }}>
@@ -863,14 +1138,25 @@ export default function UpsertPage() {
           {/* 2. 目标成绩（来自上方「目标成绩」区）→ 生成 */}
           <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ gap: 1 }}>
             <Typography variant="caption" color="text.secondary">
-              2. 目标 {achvPct === '' ? '（未填达成率）' : `${achvPct}%`}
+              2. 目标 {achvPct == null ? '（未填达成率）' : `${achvPct}%`}
               {simpleStars !== 'any' ? ` · ★${simpleStars}` : ''} → 生成 25 格判定
             </Typography>
             <Button variant="contained" size="small" startIcon={<AutoModeIcon />}
-              onClick={() => deriveDistribution()} disabled={busy || deriving}>
+              onClick={() => deriveDistribution()} disabled={busy || deriving || readOnly}>
               {deriving ? '反推中…' : (autoDerive ? '重新生成' : '生成')}
             </Button>
           </Stack>
+          {judgePendingDerive && achvPct != null && achvPct !== 101 && (
+            <Alert severity="info" sx={{ mt: 1.5, borderRadius: '12px' }}>
+              判定待反推：当前判定是切歌后的全 CP 占位。点「生成」反推、按物量自动分配，
+              或在下方判定明细手动修正后再提交。
+            </Alert>
+          )}
+          {deriveNote && (
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
+              {deriveNote}
+            </Typography>
+          )}
           {deriveResult && (() => {
             const best = deriveResult.rows?.[0]
             if (!best) return null
@@ -901,15 +1187,37 @@ export default function UpsertPage() {
               这里只保留纯协议字段（DX 分 / combo / sync / fast-late） */}
         <Grid container spacing={1.5}>
           <Grid item xs={12} sm={6} lg={3}>
-            <NumField label="deluxscore" value={form.deluxscore} onChange={set('deluxscore')}
-              hint="DX 分数。简单模式的反推会自动填入，这里可手动覆盖。" />
+            <NumField label="deluxscore" value={form.deluxscore}
+              onChange={(v) => { set('deluxscore')(v); markAdvDirty('deluxscore') }}
+              hint="DX 分数。简单模式的反推会自动填入，这里可手动覆盖（覆盖后联动不再改写）。" />
+            {advDirty.deluxscore && (
+              <Typography variant="caption" color="text.secondary">
+                已手动覆盖
+                <Button size="small" onClick={() => clearAdvDirty('deluxscore')}>恢复自动</Button>
+              </Typography>
+            )}
           </Grid>
           <Grid item xs={12} sm={6} lg={3}>
-            <NumField label="scoreRank（协议值）" value={form.score_rank} onChange={set('score_rank')}
-              hint="评级数字。由达成率自动推导（简单模式显示为文字），这里可强制覆盖。" />
+            <NumField label="scoreRank（协议值）" value={form.score_rank}
+              onChange={(v) => { set('score_rank')(v); markAdvDirty('score_rank') }}
+              hint="评级数字。由达成率自动推导（简单模式显示为文字），这里可强制覆盖（覆盖后联动不再改写）。" />
+            {advDirty.score_rank && (
+              <Typography variant="caption" color="text.secondary">
+                已手动覆盖
+                <Button size="small" onClick={() => clearAdvDirty('score_rank')}>恢复自动</Button>
+              </Typography>
+            )}
           </Grid>
           <Grid item xs={12} sm={6} lg={3}>
-            <NumField label="最大连击" value={form.max_combo} onChange={set('max_combo')} hint="本局最长的连续命中数。" />
+            <NumField label="最大连击" value={form.max_combo}
+              onChange={(v) => { set('max_combo')(v); markAdvDirty('max_combo') }}
+              hint="本局最长的连续命中数。默认按判定自动填（有 Miss 时填合法上限），手改后不再自动改写，提交时独立校验。" />
+            {advDirty.max_combo && (
+              <Typography variant="caption" color="text.secondary">
+                已手动覆盖
+                <Button size="small" onClick={() => clearAdvDirty('max_combo')}>恢复自动</Button>
+              </Typography>
+            )}
           </Grid>
           <Grid item xs={12} sm={6} lg={3}>
             <NumField label="总物量" value={form.total_combo} onChange={set('total_combo')}
@@ -947,8 +1255,15 @@ export default function UpsertPage() {
               （达成率 ≥ 80% 自动为 true）
             </Typography>
           </Typography>
-          <Toggle label="强制覆盖 isClear" checked={form.is_clear} onChange={set('is_clear')}
-            hint="仅在需要构造异常报文时使用 —— 正常情况由达成率推导" />
+          <Toggle label="强制覆盖 isClear" checked={form.is_clear}
+            onChange={(v) => { set('is_clear')(v); markAdvDirty('is_clear') }}
+            hint="仅在需要构造异常报文时使用 —— 正常情况由达成率推导（覆盖后联动不再改写）" />
+          {advDirty.is_clear && (
+            <Typography variant="caption" color="text.secondary">
+              已手动覆盖
+              <Button size="small" onClick={() => clearAdvDirty('is_clear')}>恢复自动</Button>
+            </Typography>
+          )}
         </Stack>
 
         <Typography variant="subtitle2" sx={{ mt: 2.5, mb: 1, color: 'primary.main' }}>
@@ -958,7 +1273,7 @@ export default function UpsertPage() {
           <Typography variant="caption" color="text.secondary">
             25 个判定字段，五类之和必须等于总物量（当前 {Number(form.total_combo) || 0}）。
           </Typography>
-          <Button size="small" variant="outlined" onClick={autoFillJudges}>
+          <Button size="small" variant="outlined" onClick={autoFillJudges} disabled={deriving || busy}>
             按物量自动分配
           </Button>
         </Stack>
@@ -974,9 +1289,7 @@ export default function UpsertPage() {
                     key={j}
                     label={j === 'CriticalPerfect' ? 'CP' : j === 'Perfect' ? 'P' : j === 'Great' ? 'G' : j === 'Good' ? 'GD' : 'MS'}
                     value={judge[kind][j]}
-                    onChange={(v) =>
-                      setJudge((prev) => ({ ...prev, [kind]: { ...prev[kind], [j]: v } }))
-                    }
+                    onChange={(v) => onJudgeChange(kind, j, v)}
                     type="number"
                   />
                 ))}
@@ -1066,19 +1379,29 @@ export default function UpsertPage() {
           main: '即将向舞萌DX 服务器写入一局成绩：',
           rows: [
             ['user_id', session?.user_id ?? '—'],
-            ['musicId / level', `${form.music_id} / L${form.music_level}`],
-            ['achievement', form.achievement],
-            ['deluxscore', form.deluxscore],
-            ['isClear', String(form.is_clear)],
+            ['musicId / level', `${confirmView.form.music_id} / L${confirmView.form.music_level}`],
+            ['achievement', `${(Number(confirmView.form.achievement) / 10000).toFixed(4)}%（原始值 ${confirmView.form.achievement}）`],
+            ['deluxscore', confirmView.form.deluxscore],
+            ['score_rank', `${SCORE_RANKS.find((r) => r.v === Number(confirmView.form.score_rank))?.name || '—'}（${confirmView.form.score_rank}）`],
+            ['isClear', String(confirmView.form.is_clear)],
+            ['combo_status', COMBO_BADGES.find((b) => b.v === Number(confirmView.form.combo_status))?.name ?? confirmView.form.combo_status],
+            ['sync_status', SYNC_BADGES.find((b) => b.v === Number(confirmView.form.sync_status))?.name ?? confirmView.form.sync_status],
+            ['判定总数 / total_combo', `${confirmJudgeTotal} / ${confirmView.form.total_combo}`],
+            ['max_combo', confirmView.form.max_combo],
+            ['overwrite_scores', confirmView.overwriteScores ? '是（允许改低已有成绩）' : '否'],
+            ['verify_landing', confirmView.verify ? '是（上传后落库回查）' : '否'],
+            ['extra_data', confirmView.extra?.trim() ? '有' : '无'],
           ],
           detail: '此操作会真实写入服务器。请遵守游戏服务条款，不要用于破坏游戏公平性。',
         }}
         confirmWord="确认上传"
         busy={busy}
-        onCancel={() => setConfirm(false)}
+        onCancel={() => { setConfirm(false); setConfirmSnapshot(null) }}
         onOk={async () => {
+          const snapshot = confirmSnapshot
           setConfirm(false)
-          await run(true)
+          await run(true, snapshot)
+          setConfirmSnapshot(null)
         }}
       />
     </Box>
@@ -1088,23 +1411,26 @@ export default function UpsertPage() {
 // 未登录横幅：显示在页面顶部 —— 页面内容照常渲染（只读预览），
 // 提交类按钮由各页用 readOnly 禁用。横幅本身带「去登录」。
 export function NeedLogin({ title = '此页面', desc }) {
-  const { setPage } = useApp()
+  const { session, setPage } = useApp()
+  const loggedIn = Boolean(session?.logged_in)
   return (
     <Alert
       severity="info"
       icon={<QrCodeIcon />}
       sx={{ mb: 2.5, borderRadius: '12px', alignItems: 'flex-start', py: 1.5 }}
-      action={
+      action={loggedIn ? null : (
         <Button color="inherit" size="small" variant="outlined"
           onClick={() => setPage('login')}
           sx={{ borderRadius: '9999px', whiteSpace: 'nowrap', flexShrink: 0, mt: 0.25 }}>
           去登录
         </Button>
-      }
+      )}
     >
       {/* ★ 主句一行、说明一段：不挤在同一段里；窄屏下按钮浮到右上也不挡字 */}
       <Typography variant="body2" sx={{ fontWeight: 600 }}>
-        未登录 —— 以下为{title}的只读预览，登录后才能执行操作
+        {loggedIn
+          ? `${title}功能介绍`
+          : `未登录 —— 以下为${title}的只读预览，登录后才能执行操作`}
       </Typography>
       {desc && (
         <Typography variant="caption" color="text.secondary"
