@@ -10,7 +10,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![React](https://img.shields.io/badge/React-18-087ea4?logo=react&logoColor=white)](https://react.dev)
 [![MUI](https://img.shields.io/badge/MUI-6-007fff?logo=mui&logoColor=white)](https://mui.com)
-[![Vite](https://img.shields.io/badge/Vite-5-646cff?logo=vite&logoColor=white)](https://vite.dev)
+[![Vite](https://img.shields.io/badge/Vite-6-646cff?logo=vite&logoColor=white)](https://vite.dev)
 
 </div>
 
@@ -66,6 +66,24 @@ npm run build
 ```
 
 没有真实后端时，可以 `npm run mock` 启动零依赖 mock 开发界面。
+
+### 字体子集
+
+界面字体子集（`src/fonts/` 下的 woff2 与 `src/ui-font.css`）已提交进仓库，
+干净克隆直接 `npm run dev` / `npm run build` 即可，不需要 Python 或源字体，
+启动也不会改写已提交文件。
+
+新增页面文字后需要重建子集时（维护者操作）：
+
+```bash
+pip install -r scripts/requirements.txt   # fontTools + brotli
+npm run fonts
+```
+
+重建需要把源 TTF 放到仓库外的 `../.cache/`：
+`NotoSansSC-regular.ttf`、`GoogleSansFlex-Stella.ttf`、`LXGWWenKai-Regular.ttf`。
+源字体或依赖缺失时 UI 字体脚本会警告并沿用已提交子集（退出 0）；
+About 字体脚本会警告并以非零退出，提醒补源后重跑。
 
 ## 免责声明
 

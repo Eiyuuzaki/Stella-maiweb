@@ -1,0 +1,3 @@
+# 用于生成 woff2 字体子集
+fonttools>=4.40
+brotli>=1.0

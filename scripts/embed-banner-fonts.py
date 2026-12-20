@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,15 +25,13 @@ FACES = [
 ]
 
 PATTERN = re.compile(
-    r'<style id="' + STYLE_ID + r'">.*?</style>', re.DOTALL)
+    r'<style id="' + STYLE_ID + r'">.*?</style>', re.DOTALL
+)
 
 
 def build_style() -> str:
     rules = []
     for family, path, extra in FACES:
-        if not path.exists():
-            print(f"embed fonts: {path.name} 不存在，该字体跳过")
-            continue
         payload = base64.b64encode(path.read_bytes()).decode("ascii")
         rules.append(
             f"@font-face{{font-family:'{family}';{extra}"
@@ -42,12 +41,21 @@ def build_style() -> str:
 
 
 def main() -> int:
+    missing = [path for _, path, _ in FACES if not path.is_file()]
+    if missing:
+        print(
+            "embed fonts: 缺少字体文件：" +
+            "、".join(str(path) for path in missing),
+            file=sys.stderr,
+        )
+        return 1
+
     style = build_style()
     for svg in sorted(DOCS.glob("banner-*.svg")):
         text = svg.read_text(encoding="utf-8")
         replacement = f'<style id="{STYLE_ID}">{style}</style>'
         if PATTERN.search(text):
-            text = PATTERN.sub(replacement, text)
+            text = PATTERN.sub(lambda _: replacement, text)
         else:
             text = text.replace("</defs>", f"{replacement}</defs>")
         svg.write_text(text, encoding="utf-8")

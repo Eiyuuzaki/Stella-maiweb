@@ -7,8 +7,8 @@
   "type": "module",
   "scripts": {
     "fonts": "python scripts/subset-ui-font.py && python scripts/subset-about-font.py && python scripts/write-ui-font-css.py",
-    "dev": "python scripts/subset-ui-font.py && python scripts/subset-about-font.py && python scripts/write-ui-font-css.py && vite",
-    "build": "python scripts/subset-ui-font.py && python scripts/subset-about-font.py && python scripts/write-ui-font-css.py && vite build",
+    "dev": "vite",
+    "build": "vite build",
     "preview": "vite preview",
     "mock": "node mock/server.mjs"
   },
@@ -25,6 +25,9 @@
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",
     "jsdom": "^29.1.1",
-    "vite": "^5.4.11"
+    "vite": "^6.4.6"
+  },
+  "overrides": {
+    "semver": "^7.5.2"
   }
 }

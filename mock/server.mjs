@@ -3,7 +3,16 @@
  * mock/server.mjs —— Astral Web UI 的独立 mock 后端
  * ============================================================================
  *
- * 纯 Node 零依赖，实现 web/README.md「后端契约」的完整接口（含 SSE 日志流）。
+ * 纯 Node 零依赖，覆盖 src/api.js 的全部路由：
+ * health、status、login、logout、logout/force、upsert、upsert/verify、
+ * batch/progress、unlock、charge/list、charge/buy、charge/use、snapshot、
+ * snapshots、snapshot/:id、config、config/write、authv1、reincarnate、
+ * score/chart、score/derive、delivery/list、delivery/download、stream。
+ *
+ * 已知差异：假数据是静态构造的；derive 是启发式近似，不是真实求解器；
+ * verify 只回显核对结果，不查询真实落库；ChargeGuard 是简化模型；
+ * 快照是静态构造；SSE 只推送本进程日志。
+ *
  * 用来：
  *   - 不装 Python / 不准备 Astral 工程也能开发前端界面
  *   - 演示交互、给 CI 跑冒烟测试
@@ -23,11 +32,25 @@ const portIdx = argv.indexOf('--port')
 const PORT = Number(portIdx >= 0 ? argv[portIdx + 1] : 8765) || 8765
 const HOST = '127.0.0.1'
 
+const MACHINE = {
+  client_id: 'A63E01DEMO01',
+  region_id: 1,
+  place_id: 1000,
+  place_name: 'Mock 店铺',
+  region_name: 'Mock 区域',
+}
+
+function makeKeychip(clientId, placeId) {
+  return clientId.slice(0, 4) + '-' + clientId.slice(4) + String(placeId)
+}
+
 // ---- 内存状态 --------------------------------------------------------------
 const state = {
   loggedIn: false,
+  continuable: false,
   userId: 0,
   loginDt: 0,
+  progress: { running: false, done: 0, total: 0, message: '' },
   charges: [
     { chargeId: 2, stock: 0, purchaseDate: '', validDate: '', extNum1: 0 },
     { chargeId: 3, stock: 0, purchaseDate: '', validDate: '', extNum1: 0 },
@@ -39,6 +62,8 @@ const state = {
   snapshot: null,
 }
 
+const subscribers = new Set()
+
 // ---- 工具 ------------------------------------------------------------------
 const ok = (obj) => JSON.stringify({ ok: true, ...obj })
 const fail = (code, message, status = 400) =>
@@ -47,6 +72,11 @@ const fail = (code, message, status = 400) =>
 function log(text) {
   state.logs.push({ ts: Date.now() / 1000, level: 'info', text })
   if (state.logs.length > 500) state.logs.shift()
+
+  const item = state.logs[state.logs.length - 1]
+  for (const fn of subscribers) {
+    try { fn(item) } catch { /* 连接已断 */ }
+  }
 }
 
 function session() {
@@ -65,23 +95,75 @@ function session() {
         }
       : null,
     machine: {
-      client_id: 'A63E01DEMO01',
-      region_id: 1,
-      place_id: 1000,
-      place_name: 'Mock 店铺',
-      region_name: 'Mock 区域',
+      ...MACHINE,
       ready: true,
     },
   }
 }
 
+function bodyError(code, message, status = 400) {
+  const error = new Error(message)
+  error.status = status
+  error.code = code
+  return error
+}
+
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
 function readBody(req) {
-  return new Promise((resolve) => {
-    let raw = ''
-    req.on('data', (c) => { raw += c })
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    const limit = 10 * 1024 * 1024
+    let total = 0
+    let tooLarge = false
+
+    req.on('data', (chunk) => {
+      if (tooLarge) return
+
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buffer.length
+      if (total > limit) {
+        tooLarge = true
+        chunks.length = 0
+        return
+      }
+      chunks.push(buffer)
+    })
+
+    req.on('error', reject)
+
     req.on('end', () => {
-      if (!raw) return resolve({})
-      try { resolve(JSON.parse(raw)) } catch { resolve({}) }
+      if (tooLarge) {
+        reject(bodyError('payload_too_large', '请求体超过 10 MiB 限制', 413))
+        return
+      }
+
+      const raw = Buffer.concat(chunks).toString('utf8')
+      if (!raw) {
+        resolve({})
+        return
+      }
+
+      let parsed
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        reject(bodyError('bad_json', '请求体不是合法 JSON', 400))
+        return
+      }
+
+      if (!isObject(parsed)) {
+        reject(bodyError('bad_json', '请求体必须是 JSON 对象', 400))
+        return
+      }
+
+      resolve(parsed)
     })
   })
 }
@@ -126,17 +208,39 @@ function fakeSnapshot() {
   }
 }
 
+function clearSession() {
+  state.loggedIn = false
+  state.continuable = false
+  state.userId = 0
+  state.loginDt = 0
+  state.snapshot = null
+  state.chargeRead = false
+  state.purchased = []
+}
+
 // ---- 路由 ------------------------------------------------------------------
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
+  const json = (code, body) => {
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(body)
+  }
+
   const url = new URL(req.url, `http://${HOST}:${PORT}`)
   const p = url.pathname
   const method = req.method
 
-  // CORS（前端可能跑在另一个 origin）
-  res.setHeader('Access-Control-Allow-Origin', '*')
+  // CORS（只允许本机开发 origin）
+  const origin = req.headers.origin
+  if (origin && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin)
+    res.setHeader('Vary', 'Origin')
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
-  if (method === 'OPTIONS') { res.writeHead(204); return res.end() }
+  if (method === 'OPTIONS') {
+    res.writeHead(204)
+    return res.end()
+  }
 
   // ---- SSE ----
   if (p === '/api/stream' && method === 'GET') {
@@ -150,17 +254,24 @@ const server = http.createServer(async (req, res) => {
     for (const l of state.logs.slice(-100)) {
       res.write('data: ' + JSON.stringify(l) + '\n\n')
     }
-    const timer = setInterval(() => res.write(': ping\n\n'), 15000)
-    // 订阅新日志
-    const onLog = (l) => res.write('data: ' + JSON.stringify(l) + '\n\n')
-    subscribers.add(onLog)
-    req.on('close', () => { clearInterval(timer); subscribers.delete(onLog) })
-    return
-  }
 
-  const json = (code, body) => {
-    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
-    res.end(body)
+    let cleaned = false
+    const onLog = (l) => {
+      try { res.write('data: ' + JSON.stringify(l) + '\n\n') } catch { /* 连接已断 */ }
+    }
+    const timer = setInterval(() => {
+      try { res.write(': ping\n\n') } catch { /* 连接已断 */ }
+    }, 15000)
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      clearInterval(timer)
+      subscribers.delete(onLog)
+    }
+
+    subscribers.add(onLog)
+    res.on('close', cleanup)
+    return
   }
 
   // ---- 健康 / 状态 ----
@@ -178,10 +289,44 @@ const server = http.createServer(async (req, res) => {
   // ---- 登录 / 登出 ----
   if (p === '/api/login' && method === 'POST') {
     const body = await readBody(req)
-    const qr = String(body.qr || '')
+    if (hasOwn(body, 'qr') && typeof body.qr !== 'string') {
+      return json(400, fail('bad_request', '二维码必须是字符串', 400))
+    }
+
+    const isContinue = body.is_continue === true
+    if (isContinue) {
+      if (state.loggedIn) {
+        return json(200, ok({
+          result: {
+            user_id: state.userId,
+            login_dt: state.loginDt,
+            login_id: state.loginDt * 1000,
+            preview: session().preview,
+          },
+          session: session(),
+        }))
+      }
+      if (state.continuable && state.userId) {
+        state.loggedIn = true
+        state.continuable = false
+        state.loginDt = Math.floor(Date.now() / 1000)
+        return json(200, ok({
+          result: {
+            user_id: state.userId,
+            login_dt: state.loginDt,
+            login_id: state.loginDt * 1000,
+            preview: session().preview,
+          },
+          session: session(),
+        }))
+      }
+      return json(409, fail('no_continuable_session', '没有可续关的会话：请先扫码登录', 409))
+    }
+
+    const qr = body.qr || ''
     log('=== ParseQRCode 开始运行 ===')
     log('  [接口说明] 解析二维码并换取 userId 与 token。')
-    log('  [位置参数] ' + (qr.slice(0, 40) || '(空)'))
+    log('  [位置参数] (qr 长度 ' + qr.length + ')')
     if (state.loggedIn) {
       log('[错误] 已登录，请先登出')
       return json(409, fail('already_logged_in', '已登录：请先登出再扫码新账号', 409))
@@ -197,11 +342,17 @@ const server = http.createServer(async (req, res) => {
     log('=== Ping 运行结束 ===')
 
     state.loggedIn = true
+    state.continuable = false
     state.userId = 10000000 + Math.floor(Math.random() * 89999999)
     state.loginDt = Math.floor(Date.now() / 1000)
     state.snapshot = null
 
-    const result = { user_id: state.userId, login_dt: state.loginDt, login_id: state.loginDt * 1000, preview: session().preview }
+    const result = {
+      user_id: state.userId,
+      login_dt: state.loginDt,
+      login_id: state.loginDt * 1000,
+      preview: session().preview,
+    }
     if (body.pull_snapshot !== false) {
       log('=== GetNeedUserData 开始运行 ===')
       state.snapshot = fakeSnapshot()
@@ -221,22 +372,260 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (p === '/api/logout' && method === 'POST') {
+    const body = await readBody(req)
     log('=== UserLogout 开始运行 ===')
     const was = state.loggedIn
-    state.loggedIn = false
-    state.userId = 0
-    state.loginDt = 0
-    state.snapshot = null
-    state.chargeRead = false
-    state.purchased = []
+    const continueSession = body.continue_session === true
+
+    if (continueSession && state.loggedIn) {
+      state.loggedIn = false
+      state.continuable = true
+      log('  [运行结果] 成功 True（保留会话以便续关，耗时 55 ms）')
+      log('=== UserLogout 运行结束 ===')
+      return json(200, ok({
+        result: { logged_out: true, continue_session: true, error: '' },
+        session: session(),
+      }))
+    }
+
+    clearSession()
     log('  [运行结果] 成功 True（耗时 55 ms）')
     log('=== UserLogout 运行结束 ===')
-    return json(200, ok({ result: { logged_out: was, error: '' }, session: session() }))
+    return json(200, ok({
+      result: { logged_out: was, continue_session: false, error: '' },
+      session: session(),
+    }))
+  }
+
+  if (p === '/api/logout/force' && method === 'POST') {
+    await readBody(req) // 消费请求体，避免 keep-alive 连接残留
+    const was = state.loggedIn
+    clearSession()
+    return json(200, ok({
+      result: { forced: true, logged_out: was, error: '' },
+      session: session(),
+    }))
   }
 
   const needLogin = () => {
     if (state.loggedIn) return null
     return json(409, fail('not_logged_in', '尚未登录：请先扫码登录', 409))
+  }
+
+  // ---- 成绩核对 ----
+  if (p === '/api/upsert/verify' && method === 'POST') {
+    const denied = needLogin()
+    if (denied) return denied
+    const body = await readBody(req)
+    if (!Array.isArray(body.plays)) {
+      return json(400, fail('bad_request', 'plays 必须是数组', 400))
+    }
+    for (const play of body.plays) {
+      if (!isObject(play) || !Number.isFinite(play.music_id) || !Number.isFinite(play.music_level)) {
+        return json(400, fail('bad_request', 'plays 中每项必须包含有限数 music_id 和 music_level', 400))
+      }
+    }
+    return json(200, ok({
+      result: {
+        user_id: Number(body.user_id) || state.userId,
+        checked: body.plays.length,
+        verified: body.plays.map((play) => ({
+          music_id: play.music_id,
+          music_level: play.music_level,
+          achievement: play.achievement ?? null,
+          found: true,
+          matches: true,
+        })),
+      },
+    }))
+  }
+
+  // ---- 批处理进度 ----
+  if (p === '/api/batch/progress' && method === 'GET') {
+    return json(200, ok({ progress: state.progress }))
+  }
+  if (p === '/api/batch/progress' && method === 'POST') {
+    const body = await readBody(req)
+    if (hasOwn(body, 'running') && typeof body.running !== 'boolean') {
+      return json(400, fail('bad_request', 'running 必须是布尔值', 400))
+    }
+    if (hasOwn(body, 'done') && (!Number.isFinite(body.done) || body.done < 0)) {
+      return json(400, fail('bad_request', 'done 必须是大于等于 0 的有限数', 400))
+    }
+    if (hasOwn(body, 'total') && (!Number.isFinite(body.total) || body.total < 0)) {
+      return json(400, fail('bad_request', 'total 必须是大于等于 0 的有限数', 400))
+    }
+    if (hasOwn(body, 'message') && typeof body.message !== 'string') {
+      return json(400, fail('bad_request', 'message 必须是字符串', 400))
+    }
+    if (hasOwn(body, 'running')) state.progress.running = body.running
+    if (hasOwn(body, 'done')) state.progress.done = Math.floor(body.done)
+    if (hasOwn(body, 'total')) state.progress.total = Math.floor(body.total)
+    if (hasOwn(body, 'message')) state.progress.message = body.message
+    return json(200, ok({ progress: state.progress }))
+  }
+
+  // ---- 成绩图表与推导 ----
+  if (p === '/api/score/chart' && method === 'POST') {
+    const body = await readBody(req)
+    if (!Number.isFinite(body.music_id) || !Number.isInteger(body.music_id) || body.music_id <= 0) {
+      return json(400, fail('bad_request', 'music_id 必须是有限正整数', 400))
+    }
+    if (!Number.isFinite(body.level) || !Number.isInteger(body.level) || body.level < 0) {
+      return json(400, fail('bad_request', 'level 必须是大于等于 0 的有限整数', 400))
+    }
+
+    const musicId = body.music_id
+    const counts = {
+      tap: 400 + (musicId % 200),
+      hold: 20 + (musicId % 30),
+      slide: 30 + (musicId % 40),
+      touch: 10 + (musicId % 20),
+      break: 5 + (musicId % 10),
+    }
+    const total = Object.values(counts).reduce((sum, value) => sum + value, 0)
+    return json(200, ok({
+      result: {
+        music_id: musicId,
+        level: body.level,
+        title: 'Mock 谱面 ' + musicId,
+        counts,
+        total,
+      },
+    }))
+  }
+
+  if (p === '/api/score/derive' && method === 'POST') {
+    const body = await readBody(req)
+    const keys = ['tap', 'hold', 'slide', 'touch', 'break']
+    if (!isObject(body.counts) || keys.some((key) =>
+      !Number.isFinite(body.counts[key]) ||
+      !Number.isInteger(body.counts[key]) ||
+      body.counts[key] < 0
+    )) {
+      return json(400, fail('bad_request', 'counts 必须包含 tap、hold、slide、touch、break 五个非负有限整数', 400))
+    }
+    if (!Number.isFinite(body.target_achievement_pct) ||
+        body.target_achievement_pct <= 0 ||
+        body.target_achievement_pct > 101) {
+      return json(400, fail('bad_request', 'target_achievement_pct 必须大于 0 且小于等于 101', 400))
+    }
+    if (hasOwn(body, 'limit') && !Number.isFinite(body.limit)) {
+      return json(400, fail('bad_request', 'limit 必须是有限数', 400))
+    }
+    if (hasOwn(body, 'target_dx') &&
+        body.target_dx !== null &&
+        !Number.isFinite(body.target_dx)) {
+      return json(400, fail('bad_request', 'target_dx 必须是有限数或 null', 400))
+    }
+
+    const pct = body.target_achievement_pct
+    const limit = hasOwn(body, 'limit')
+      ? Math.max(1, Math.min(10, Math.floor(body.limit)))
+      : 5
+    const total = keys.reduce((sum, key) => sum + body.counts[key], 0)
+
+    const allocate = (target, available) => {
+      const entries = keys.map((key) => ({ key, value: available[key] }))
+      const availableTotal = entries.reduce((sum, item) => sum + item.value, 0)
+      let remaining = Math.min(Math.max(0, Math.round(target)), availableTotal)
+      const result = Object.fromEntries(keys.map((key) => [key, 0]))
+      if (!remaining || !availableTotal) return result
+
+      const raw = entries.map((item) => ({
+        ...item,
+        exact: remaining * item.value / availableTotal,
+      }))
+      for (const item of raw) {
+        result[item.key] = Math.min(item.value, Math.floor(item.exact))
+      }
+      let left = remaining - Object.values(result).reduce((sum, value) => sum + value, 0)
+      raw.sort((a, b) => (b.exact - Math.floor(b.exact)) - (a.exact - Math.floor(a.exact)))
+      while (left > 0) {
+        let changed = false
+        for (const item of raw) {
+          if (left <= 0) break
+          if (result[item.key] < item.value) {
+            result[item.key] += 1
+            left -= 1
+            changed = true
+          }
+        }
+        if (!changed) break
+      }
+      return result
+    }
+
+    const makeMatrix = () => {
+      const matrix = Object.fromEntries(keys.map((key) => [key, {
+        CriticalPerfect: body.counts[key],
+        Perfect: 0,
+        Great: 0,
+        Good: 0,
+        Miss: 0,
+      }]))
+
+      if (pct >= 101 || total === 0) return matrix
+
+      const deficit = Math.max(0, (100 - pct) / 100)
+      const missTotal = Math.round(total * deficit * 0.6)
+      const greatTotal = Math.round(total * deficit * 0.3)
+      const goodTotal = Math.round(total * deficit * 0.1)
+      const assigned = Object.fromEntries(keys.map((key) => [key, 0]))
+
+      const assign = (field, amount) => {
+        const available = Object.fromEntries(keys.map((key) => [
+          key,
+          body.counts[key] - assigned[key],
+        ]))
+        const allocation = allocate(amount, available)
+        for (const key of keys) {
+          matrix[key][field] = allocation[key]
+          assigned[key] += allocation[key]
+          matrix[key].CriticalPerfect = body.counts[key] - assigned[key]
+        }
+      }
+
+      assign('Miss', missTotal)
+      assign('Great', greatTotal)
+      assign('Good', goodTotal)
+      return matrix
+    }
+
+    const moveOneToPerfect = (matrix, key) => {
+      if (matrix[key] && matrix[key].CriticalPerfect > 0) {
+        matrix[key].CriticalPerfect -= 1
+        matrix[key].Perfect += 1
+        return true
+      }
+      return false
+    }
+
+    const baseMatrix = makeMatrix()
+    const rows = Array.from({ length: Math.min(limit, 3) }, (_, index) => {
+      const judgeMatrix = Object.fromEntries(keys.map((key) => [
+        key,
+        { ...baseMatrix[key] },
+      ]))
+      if (index >= 1) moveOneToPerfect(judgeMatrix, 'tap')
+      if (index >= 2) moveOneToPerfect(judgeMatrix, 'hold')
+      return {
+        judge_matrix: judgeMatrix,
+        achievement_pct: pct,
+        achievement_min_pct: Math.max(0, pct - 0.05),
+        achievement_max_pct: Math.min(101, pct + 0.05),
+        dx: body.target_dx ?? Math.round(total * 3 * 0.95),
+        dx_min: Math.round(total * 3 * 0.9),
+      }
+    })
+
+    return json(200, ok({
+      result: {
+        rows,
+        target_pct: pct,
+        total_notes: total,
+      },
+    }))
   }
 
   // ---- 写操作 ----
@@ -251,24 +640,32 @@ const server = http.createServer(async (req, res) => {
       const denied = needLogin()
       if (denied) return denied
       const body = await readBody(req)
-      const confirm = !!body.confirm
+      const confirm = body.confirm === true
 
       if (name === '/api/charge/buy') {
-        const held = state.charges.filter((c) => c.stock > 0)
-        if (held.length && confirm) {
+        const heldBefore = state.charges
+          .filter((charge) => charge.stock > 0)
+          .map((charge) => ({ ...charge }))
+        const cid = Number(body.charge_id)
+        if (!hasOwn(body, 'charge_id') ||
+            !Number.isInteger(cid) ||
+            !state.charges.some((charge) => charge.chargeId === cid)) {
+          return json(400, fail('bad_charge_id', 'charge_id 不合法：必须是已知的票种 ID', 400))
+        }
+        if (heldBefore.length) {
           log('[错误] 账号已持有功能票，拒绝购买')
-          return json(409, fail('charge_guard_no_stock', '账号已持有功能票，拒绝购买（重复购买有封号风险）', 409))
+          return json(409, fail('charge_guard_already_held', '账号已持有功能票，拒绝购买（重复购买有封号风险）', 409))
         }
-        if (!state.chargeRead && confirm) {
+        if (!state.chargeRead) {
           log('[错误] 未查询过票券，ChargelogGuardError')
-          return json(409, fail('charge_guard_no_stock', '买票前必须先查过 GetUserCharge', 409))
+          return json(409, fail('charge_guard_no_fresh_read', '买票前必须先查过 GetUserCharge', 409))
         }
-        const cid = Number(body.charge_id || 5)
-        if (state.purchased.includes(cid) && confirm) {
-          return json(409, fail('charge_guard_no_stock', '同账号同进程只允许买一次票', 409))
+        if (state.purchased.includes(cid)) {
+          return json(409, fail('charge_guard_already_purchased', '同账号同进程只允许买一次票', 409))
         }
+
         if (confirm) {
-          const row = state.charges.find((c) => c.chargeId === cid) || state.charges[2]
+          const row = state.charges.find((charge) => charge.chargeId === cid)
           row.stock = 1
           row.purchaseDate = new Date().toISOString().slice(0, 19).replace('T', ' ')
           row.validDate = new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10) + ' 04:00:00.0'
@@ -279,32 +676,65 @@ const server = http.createServer(async (req, res) => {
         log('=== UpsertUserChargelog 运行结束 ===')
         return json(200, ok({
           dry_run: !confirm,
-          result: { held_before: state.charges.filter((c) => c.stock > 0), held_after: state.charges.filter((c) => c.stock > 0) },
+          result: {
+            held_before: heldBefore,
+            held_after: state.charges
+              .filter((charge) => charge.stock > 0)
+              .map((charge) => ({ ...charge })),
+          },
         }))
       }
 
       if (name === '/api/charge/use') {
-        const held = state.charges.filter((c) => c.stock > 0)
+        if (body.ticket_id != null) {
+          const ticketId = Number(body.ticket_id)
+          if (!Number.isInteger(ticketId)) {
+            return json(400, fail('bad_request', 'ticket_id 必须是整数', 400))
+          }
+        }
+
+        const held = state.charges.filter((charge) => charge.stock > 0)
         if (!held.length) {
           return json(409, fail('no_held_ticket', '账号当前没有持有任何功能票，没有可消耗的东西', 409))
         }
-        const target = body.ticket_id != null
-          ? held.find((c) => c.chargeId === Number(body.ticket_id))
-          : held[0]
+        const ticketId = body.ticket_id != null ? Number(body.ticket_id) : null
+        const target = ticketId == null
+          ? held[0]
+          : held.find((charge) => charge.chargeId === ticketId)
         if (!target) {
           return json(409, fail('ticket_not_held', '指定的 chargeId 当前并不持有', 409))
         }
         if (confirm) target.stock = Math.max(0, target.stock - 1)
         return json(200, ok({
           dry_run: !confirm,
-          result: { ticket: 'Mockチケット', ticket_id: target.chargeId, credit_num: 1, play_credit: 2, stock_after: target.stock, still_held: target.stock > 0 },
+          result: {
+            ticket: 'Mockチケット',
+            ticket_id: target.chargeId,
+            credit_num: 1,
+            play_credit: 2,
+            stock_after: target.stock,
+            still_held: target.stock > 0,
+          },
         }))
       }
 
-      // upsert / unlock
-      if (name === '/api/unlock' && !(body.music_ids || []).length) {
-        return json(400, fail('bad_request', 'music_ids 不能为空', 400))
+      if (name === '/api/upsert') {
+        if (hasOwn(body, 'plays') && !Array.isArray(body.plays)) {
+          return json(400, fail('bad_request', 'plays 必须是数组', 400))
+        }
+        if (hasOwn(body, 'play') && !isObject(body.play)) {
+          return json(400, fail('bad_request', 'play 必须是对象', 400))
+        }
       }
+
+      if (name === '/api/unlock') {
+        if (!Array.isArray(body.music_ids) ||
+            body.music_ids.length === 0 ||
+            body.music_ids.some((id) => !Number.isFinite(id))) {
+          return json(400, fail('bad_request', 'music_ids 不能为空且元素必须是有限数', 400))
+        }
+      }
+
       log('=== UpsertUserAll 开始运行 ===')
       log('  [接口说明] 上传一局成绩（UpsertUserAllApi，★ 有副作用）')
       log('  [运行结果] ' + (confirm ? '成功 UpsertResponseVO(3 字段)（耗时 1342 ms）' : '成功 UserAllRequestVO(7 字段)（耗时 38 ms）'))
@@ -335,7 +765,7 @@ const server = http.createServer(async (req, res) => {
     return json(200, ok({
       result: {
         list: state.charges,
-        held: state.charges.filter((c) => c.stock > 0),
+        held: state.charges.filter((charge) => charge.stock > 0),
         guard: {
           has_fresh_read: true,
           last_read_age: 0,
@@ -351,138 +781,207 @@ const server = http.createServer(async (req, res) => {
     const denied = needLogin()
     if (denied) return denied
     if (!state.snapshot) return json(404, fail('no_snapshot', '当前会话没有快照（登录时没抓）', 404))
-    const { _userId, _failed, ...nodes } = state.snapshot
-    return json(200, ok({ result: {
-      summary: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, Array.isArray(v) ? v.length : 1])),
-      failed: [], user_id: _userId, nodes,
-    } }))
-  }
-  if (p === '/api/snapshots' && method === 'GET') {
-    return json(200, ok({ result: state.loggedIn ? [{ user_id: state.userId, size: 584600, mtime: Math.floor(Date.now() / 1000) }] : [] }))
-  }
-  if (p.startsWith('/api/snapshot/') && method === 'GET') {
-    const id = Number(p.split('/').pop())
-    if (!state.loggedIn || id !== state.userId || !state.snapshot) {
-      return json(404, fail('not_found', '没有 user_id=' + id + ' 的存档', 404))
+      const { _userId, _failed, ...nodes } = state.snapshot
+      return json(200, ok({
+        result: {
+          summary: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, Array.isArray(v) ? v.length : 1])),
+          failed: [...(_failed || [])],
+          user_id: _userId,
+          nodes,
+        },
+      }))
     }
-    const { _userId, _failed, ...nodes } = state.snapshot
-    return json(200, ok({ result: {
-      summary: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, Array.isArray(v) ? v.length : 1])),
-      failed: [], user_id: id, nodes,
-    } }))
-  }
-
-  // ---- config.py 机台标识 ----
-  if (p === '/api/config' && method === 'GET') {
-    return json(200, ok({ result: {
-      client_id: 'A63E01DEMO01', region_id: 1, place_id: 1000,
-      place_name: 'Mock 店铺', region_name: 'Mock 区域',
-      keychip_id: 'A63E-01DEMO011007',
-      authv1_write_config: false,
-      config_exists: true,
-      config_path: '(mock)/config.py',
-    } }))
-  }
-  if (p === '/api/config/write' && method === 'POST') {
-    const denied = needLogin()
-    if (denied) return denied
-    const body = await readBody(req)
-    if (!String(body.client_id || '').trim()) {
-      return json(400, fail('bad_request', 'CLIENT_ID 不能为空', 400))
+    if (p === '/api/snapshots' && method === 'GET') {
+      return json(200, ok({
+        result: state.loggedIn
+          ? [{ user_id: state.userId, size: 584600, mtime: Math.floor(Date.now() / 1000) }]
+          : [],
+      }))
     }
-    log('=== write_back_config 开始运行 ===')
-    log('  [已备份] (mock)/config.py.bak')
-    log('  [已写回] (mock)/config.py')
-    log('=== write_back_config 运行结束 ===')
-    return json(200, ok({ result: {
-      written: body.write_file !== false,
-      backup: '(mock)/config.py.bak',
-      path: '(mock)/config.py',
-      values: {
-        client_id: String(body.client_id).trim(),
-        region_id: Number(body.region_id || 0),
-        place_id: Number(body.place_id || 0),
-        place_name: body.place_name || '',
-        region_name: body.region_name || '',
-      },
-      keychip_id: String(body.client_id).slice(0, 4) + '-' + String(body.client_id).slice(4) + String(body.place_id || 0),
-    }, session: session() }))
-  }
-  if (p === '/api/authv1' && method === 'POST') {
-    const body = await readBody(req)
-    const kc = String(body.keychip || '').trim()
-    if (!kc) return json(400, fail('bad_request', 'keychip 不能为空', 400))
-    const short = kc.replace(/-/g, '').slice(0, 11).toUpperCase()
-    return json(200, ok({ result: {
-      client_id: short, region_id: 1, place_id: 1007,
-      place_name: '反查店铺', region_name: '反查区域',
-      keychip: kc, result: 1,
-    } }))
-  }
-
-  // ---- 转生 ----
-  if (p === '/api/reincarnate' && method === 'POST') {
-    const denied = needLogin()
-    if (denied) return denied
-    const body = await readBody(req)
-    if (!body.dst_qr) return json(400, fail('bad_request', 'dst_qr 不能为空', 400))
-    if (!body.src_json && !body.src_qr) return json(400, fail('bad_request', 'src_json 和 src_qr 至少要给一个', 400))
-    if (![1, 3, 4].includes(Number(body.per_packet || 4))) {
-      return json(400, fail('bad_request', 'per_packet 只能是 1/3/4', 400))
+    if (p.startsWith('/api/snapshot/') && method === 'GET') {
+      const id = Number(p.split('/').pop())
+      if (!state.loggedIn || id !== state.userId || !state.snapshot) {
+        return json(404, fail('not_found', '没有 user_id=' + id + ' 的存档', 404))
+      }
+      const { _userId, _failed, ...nodes } = state.snapshot
+      return json(200, ok({
+        result: {
+          summary: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, Array.isArray(v) ? v.length : 1])),
+          failed: [...(_failed || [])],
+          user_id: id,
+          nodes,
+        },
+      }))
     }
-    const per = Number(body.per_packet || 4)
-    const total = Number(body.limit) || 739
-    const batches = []
-    for (let n = total; n > 0; n -= per) batches.push(Math.min(per, n))
-    log('=== reincarnate 开始运行 ===')
-    log('  计划：共 ' + total + ' 首 -> ' + batches.length + ' 包，每包 ' + batches.slice(0, 12).join('/') + (batches.length > 12 ? '...' : ''))
-    log('  ★ 已避开 2 首包')
-    log('=== reincarnate 运行结束 ===')
-    return json(200, ok({ result: {
-      exit_code: 0,
-      meaning: 'ok',
-      plan_only: !body.confirm,
-      argv: [],
-      batches,
-      total,
-    } }))
-  }
 
-  // ---- 更新包 ----
-  if (p === '/api/delivery/list' && method === 'POST') {
-    const body = await readBody(req)
-    log('\n------------------------------------------------------------\n更新包清单\n------------------------------------------------------------')
-    const items = [
-      { idx: 1, kind: 'app', section: 'COMMON', key: 'INSTALL1', url: 'https://example.invalid/a000.app', name: 'A000.app', size: 1288490188, note: '', info_name: 'patch_info' },
-      { idx: 2, kind: 'app', section: 'COMMON', key: 'INSTALL2', url: 'https://example.invalid/a001.app', name: 'A001.app', size: 214748364, note: '', info_name: 'patch_info' },
-      { idx: 3, kind: 'opt', section: 'OPTION', key: 'OPT1', url: 'https://example.invalid/option.opt', name: 'option.opt', size: 52428800, note: '', info_name: 'option_info' },
-    ]
-    return json(200, ok({ result: {
-      items,
-      meta: { dli_raw: 'result=1&uri=https://example.invalid/patch_info|https://example.invalid/option_info', title_ver: body.ver || '1.55', client_id: body.keychip || 'A63E01DEMO01', instructions: [], infos: {} },
-    } }))
-  }
-  if (p === '/api/delivery/download' && method === 'POST') {
-    const body = await readBody(req)
-    const files = (body.indexes || []).map((i) => ({
-      idx: i, name: ['A000.app', 'A001.app', 'option.opt'][i - 1] || `pkg${i}.bin`,
-      dest: `(mock)/download/pkg${i}.bin`, ok: true, size: 1024,
-    }))
-    return json(200, ok({ result: { out_dir: '(mock)/download', files } }))
-  }
+    // ---- config.py 机台标识 ----
+    if (p === '/api/config' && method === 'GET') {
+      return json(200, ok({
+        result: {
+          ...MACHINE,
+          keychip_id: makeKeychip(MACHINE.client_id, MACHINE.place_id),
+          authv1_write_config: false,
+          config_exists: true,
+          config_path: '(mock)/config.py',
+        },
+      }))
+    }
+    if (p === '/api/config/write' && method === 'POST') {
+      const denied = needLogin()
+      if (denied) return denied
+      const body = await readBody(req)
+      const clientId = String(body.client_id || '').trim()
+      if (!clientId) {
+        return json(400, fail('bad_request', 'CLIENT_ID 不能为空', 400))
+      }
+      const rawRegionId = Number(body.region_id || 0)
+      const rawPlaceId = Number(body.place_id || 0)
+      const regionId = Number.isFinite(rawRegionId) ? rawRegionId : 0
+      const placeId = Number.isFinite(rawPlaceId) ? rawPlaceId : 0
 
-  json(404, fail('not_found', '未知路径：' + method + ' ' + p, 404))
+      log('=== write_back_config 开始运行 ===')
+      log('  [已备份] (mock)/config.py.bak')
+      log('  [已写回] (mock)/config.py')
+      log('=== write_back_config 运行结束 ===')
+      return json(200, ok({
+        result: {
+          written: body.write_file !== false,
+          backup: '(mock)/config.py.bak',
+          path: '(mock)/config.py',
+          values: {
+            client_id: clientId,
+            region_id: regionId,
+            place_id: placeId,
+            place_name: body.place_name || '',
+            region_name: body.region_name || '',
+          },
+          keychip_id: makeKeychip(clientId, placeId),
+        },
+        session: session(),
+      }))
+    }
+    if (p === '/api/authv1' && method === 'POST') {
+      const body = await readBody(req)
+      const kc = String(body.keychip || '').trim()
+      if (!kc) return json(400, fail('bad_request', 'keychip 不能为空', 400))
+      const normalized = kc.replace(/-/g, '').toUpperCase()
+      if (normalized.length < 12) {
+        return json(400, fail('bad_request', 'keychip 格式不正确', 400))
+      }
+      const clientId = normalized.slice(0, 12)
+      const suffix = normalized.slice(12)
+      const placeId = /^\d+$/.test(suffix) ? Number(suffix) : MACHINE.place_id
+      return json(200, ok({
+        result: {
+          client_id: clientId,
+          region_id: MACHINE.region_id,
+          place_id: placeId,
+          place_name: MACHINE.place_name,
+          region_name: MACHINE.region_name,
+          keychip: kc,
+          result: 1,
+        },
+      }))
+    }
+
+    // ---- 转生 ----
+    if (p === '/api/reincarnate' && method === 'POST') {
+      const denied = needLogin()
+      if (denied) return denied
+      const body = await readBody(req)
+      if (!body.dst_qr) return json(400, fail('bad_request', 'dst_qr 不能为空', 400))
+      if (!body.src_json && !body.src_qr) return json(400, fail('bad_request', 'src_json 和 src_qr 至少要给一个', 400))
+      if (![1, 3, 4].includes(Number(body.per_packet || 4))) {
+        return json(400, fail('bad_request', 'per_packet 只能是 1/3/4', 400))
+      }
+      const per = Number(body.per_packet || 4)
+      let total
+      if (!hasOwn(body, 'limit')) {
+        total = 739
+      } else {
+        total = Number(body.limit)
+        if (!Number.isFinite(total) || !Number.isInteger(total) || total < 0) {
+          return json(400, fail('bad_request', 'limit 必须是大于等于 0 的有限整数', 400))
+        }
+      }
+      total = Math.min(total, 1000)
+
+      const batches = []
+      for (let n = total; n > 0; n -= per) batches.push(Math.min(per, n))
+      log('=== reincarnate 开始运行 ===')
+      log('  计划：共 ' + total + ' 首 -> ' + batches.length + ' 包，每包 ' + batches.slice(0, 12).join('/') + (batches.length > 12 ? '...' : ''))
+      log('  ★ 已避开 2 首包')
+      log('=== reincarnate 运行结束 ===')
+      return json(200, ok({
+        result: {
+          exit_code: 0,
+          meaning: 'ok',
+          plan_only: body.confirm !== true,
+          argv: [],
+          batches,
+          total,
+        },
+      }))
+    }
+
+    // ---- 更新包 ----
+    if (p === '/api/delivery/list' && method === 'POST') {
+      const body = await readBody(req)
+      log('\n------------------------------------------------------------\n更新包清单\n------------------------------------------------------------')
+      const items = [
+        { idx: 1, kind: 'app', section: 'COMMON', key: 'INSTALL1', url: 'https://example.invalid/a000.app', name: 'A000.app', size: 1288490188, note: '', info_name: 'patch_info' },
+        { idx: 2, kind: 'app', section: 'COMMON', key: 'INSTALL2', url: 'https://example.invalid/a001.app', name: 'A001.app', size: 214748364, note: '', info_name: 'patch_info' },
+        { idx: 3, kind: 'opt', section: 'OPTION', key: 'OPT1', url: 'https://example.invalid/option.opt', name: 'option.opt', size: 52428800, note: '', info_name: 'option_info' },
+      ]
+      return json(200, ok({
+        result: {
+          items,
+          meta: {
+            dli_raw: 'result=1&uri=https://example.invalid/patch_info|https://example.invalid/option_info',
+            title_ver: body.ver || '1.55',
+            client_id: body.keychip || MACHINE.client_id,
+            instructions: [],
+            infos: {},
+          },
+        },
+      }))
+    }
+    if (p === '/api/delivery/download' && method === 'POST') {
+      const body = await readBody(req)
+      const indexes = hasOwn(body, 'indexes') ? body.indexes : []
+      if (!Array.isArray(indexes) || indexes.some((index) => !Number.isInteger(index))) {
+        return json(400, fail('bad_request', 'indexes 必须是整数数组', 400))
+      }
+      const files = indexes.map((i) => ({
+        idx: i,
+        name: ['A000.app', 'A001.app', 'option.opt'][i - 1] || `pkg${i}.bin`,
+        dest: `(mock)/download/pkg${i}.bin`,
+        ok: true,
+        size: 1024,
+      }))
+      return json(200, ok({ result: { out_dir: '(mock)/download', files } }))
+    }
+
+  return json(404, fail('not_found', '未知路径：' + method + ' ' + p, 404))
+}
+
+// 顶层兜底：任何 handler 异常都收成 JSON 错误响应，不让进程崩溃（MF-25）。
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((error) => {
+    if (!res.headersSent) {
+      res.writeHead(error?.status || 500, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(fail(
+        error?.code || 'internal_error',
+        error?.message || 'mock 内部错误',
+        error?.status || 500,
+      ))
+    } else {
+      res.end()
+    }
+  })
 })
 
-const subscribers = new Set()
-const _log = log
-log = (text) => {           // 让 log() 同时推给 SSE 订阅者
-  _log(text)
-  const item = state.logs[state.logs.length - 1]
-  for (const fn of subscribers) {
-    try { fn(item) } catch { /* 连接已断 */ }
-  }
-}
+server.on('error', (error) => console.error('[mock] server error', error))
 
 server.listen(PORT, HOST, () => {
   console.log(`[mock] Astral Web UI mock 后端运行在 http://${HOST}:${PORT}`)

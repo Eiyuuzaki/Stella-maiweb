@@ -3,8 +3,9 @@
 // "The requested module does not provide an export named 'X'"，然后整个树挂掉）。
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const SRC = path.join(process.cwd(), 'src')
+const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src')
 const files = fs.readdirSync(SRC).filter((f) => /\.(jsx?|mjs)$/.test(f))
 
 // 已知的全局/外部模块
@@ -12,6 +13,8 @@ const BUILTINS = new Set(['react', 'react-dom', 'react-dom/client', 'react/jsx-r
 
 // 收集每个本地模块导出的命名
 function exportsOf(file) {
+  if (path.extname(file) === '.json') return new Set(['default'])
+
   const text = fs.readFileSync(file, 'utf8')
   const names = new Set()
   // export function X / export const X / export class X
@@ -58,7 +61,11 @@ for (const f of files) {
     if (!src.startsWith('.')) continue          // 只核对相对导入
     const rel = src.replace(/^\.\//, '')
     const ex = getExports(rel)
-    if (ex === null) { console.log(`  ?? ${f}: 找不到本地模块 ${src}`); continue }
+    if (ex === null) {
+      problems++
+      console.log(`  ✗ ${f}: 找不到本地模块 ${src}`)
+      continue
+    }
     if (ex.has('*')) continue
 
     if (named) {
@@ -72,10 +79,11 @@ for (const f of files) {
         }
       }
     }
-    if (dflt && !named && !star && !ex.has('default') && !ex.has(dflt)) {
+    if (dflt && !ex.has('default')) {
       problems++
       console.log(`  ✗ ${f}  import ${dflt} from '${src}'  —— ${rel} 没有 default 导出`)
     }
   }
 }
 console.log(problems === 0 ? '=== 相对导入全部对得上 ===' : `=== ${problems} 处导入不匹配 ===`)
+if (problems > 0) process.exitCode = 1
