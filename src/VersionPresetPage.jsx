@@ -138,7 +138,9 @@ function effectiveComboStatus(target, combo, zero) {
 }
 
 function planRow(chart, { target, dx, combo, sync, zero }) {
-  const t = zero ? 0 : clampAchievement(target)
+  // 达成率量化到 4 位小数：提交整数 achievement 与 rank/is_clear/徽章派生统一口径，
+  // 避免 79.99996 提交 800000 却 is_clear=false 这类量化不一致（6666api DS1214 核对）
+  const t = zero ? 0 : Math.round(clampAchievement(target) * 10000) / 10000
   const theory = chart.total * 3
   let d = zero ? 0 : Math.min(theory, Math.max(0, Math.trunc(Number(dx) || 0)))
   if (!zero && t >= 101) d = theory
@@ -216,14 +218,20 @@ function loadQueue() {
           if (!r || typeof r !== 'object' || Array.isArray(r)) return null
           if (!Number.isFinite(r.musicId) || !Number.isFinite(r.level)
             || !Number.isFinite(r.target) || !Number.isFinite(r.dx)) return null
-          const target = clampAchievement(r.target)
-          const comboStatus = (r.comboStatus === undefined || r.comboStatus === null)
-            ? combo
-            : toInt(r.comboStatus, 0, 4, combo)
-          const syncStatus = (r.syncStatus === undefined || r.syncStatus === null)
-            ? sync
-            : toInt(r.syncStatus, 0, 5, sync)
-          return { ...r, musicId: r.musicId, level: r.level, target, dx: r.dx, comboStatus, syncStatus }
+          // 恢复的行不可信：重跑 planRow 重算 judges/errors/徽章/dx 钳制，
+          // 不直接信任存储的派生字段（6666api DS1214 核对）
+          const notes = r.notes
+          const total = Number(r.total)
+          if (!notes || typeof notes !== 'object' || !Number.isFinite(total) || total <= 0) return null
+          const type = r.type === 'dx' ? 'dx' : 'standard'
+          const chart = { ...r, notes, total, type }
+          return planRow(chart, {
+            target: r.target,
+            dx: r.dx,
+            combo: toInt(r.comboStatus, 0, 4, combo),
+            sync: toInt(r.syncStatus, 0, 5, sync),
+            zero: Boolean(r.zeroOut) || zeroOut,
+          })
         }).filter(Boolean)
         planned = rows.length ? rows : null
       }
