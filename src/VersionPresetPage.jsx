@@ -519,7 +519,7 @@ export default function VersionPresetPage() {
     } finally {
       if (!cancelledRef.current) {
         // 先在会话仍活动时重拉快照（释放后会话已结束，再拉只会误报失败）；释放后登出 effect 会清快照
-        if (uploadedAny) await loadSnapshot(session?.user_id)
+        if (uploadedAny) await loadSnapshot(session?.user_id).catch(() => {})
         // logout(true) 已尝试但未完成续关时也要尽力释放，避免会话悬在续关态
         if (continued || logoutAttempted) {
           try { await api.logout(false) } catch { /* 已释放或失败则忽略 */ }
@@ -547,6 +547,11 @@ export default function VersionPresetPage() {
         const key = `${p.musicId}:${p.level}`
         if (uploadedKeys.has(key)) continue
         if (task.onlyAnomaly && !anomalyReason(existingRows.get(key))) continue
+        // 与 else 分支同口径：非覆盖任务不拿入队时的旧计划覆盖运行期间的新成绩
+        if (!task.onlyAnomaly && !zero && !overwriteTask) {
+          const stored = existing.get(key)
+          if (stored != null && stored >= Math.round(clampAchievement(p.target) * 10000)) continue
+        }
         rows.push(planRow(chart, {
           target: p.target,
           dx: p.dx,
@@ -668,9 +673,10 @@ export default function VersionPresetPage() {
     if (!session?.logged_in || queueRunning || running || !snapshotReady) return
     const tasks = queue.filter((task) => task.status === 'pending')
     if (!tasks.length) return
-    // 入队时绑定的账号与当前登录账号不一致时阻断，避免把 A 账号的计划发到 B 账号
-    if (tasks.some((task) => task.userId != null && task.userId !== session?.user_id)) {
-      setPreviewError('队列中有其他账号的任务，已阻断执行；请删除该任务或切回原账号')
+    // 入队时绑定的账号与当前登录账号不一致时阻断，避免把 A 账号的计划发到 B 账号；
+    // 无账号绑定的旧任务同样阻断（无法确认归属），删除后重新入队即可
+    if (tasks.some((task) => task.userId !== session?.user_id)) {
+      setPreviewError('队列中有其他账号（或未绑定账号）的任务，已阻断执行；请删除该任务或切回原账号')
       return
     }
     // ?api= 指向第三方主机时，写操作前二次确认目标（MF-01）
@@ -716,7 +722,7 @@ export default function VersionPresetPage() {
     } finally {
       if (!cancelledRef.current) {
         // 先在会话仍活动时重拉快照，再按续关标志决定是否释放
-        if (roundState.uploadedAny) await loadSnapshot(session?.user_id)
+        if (roundState.uploadedAny) await loadSnapshot(session?.user_id).catch(() => {})
         if (roundState.continued || roundState.logoutAttempted) {
           try { await api.logout(false) } catch { /* 忽略 */ }
         }
