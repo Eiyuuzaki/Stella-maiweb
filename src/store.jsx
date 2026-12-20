@@ -38,6 +38,7 @@ export function AppProvider({ children }) {
   const lockSet = useRef(new Set())
   const statusSeq = useRef(0)
   const healthSeq = useRef(0)
+  const toastSeq = useRef(0)
 
   const toggleMode = useCallback(() => {
     setMode((m) => {
@@ -48,7 +49,8 @@ export function AppProvider({ children }) {
   }, [])
 
   const notify = useCallback((kind, text) => {
-    setToast({ kind, text, id: Date.now() })
+    toastSeq.current += 1
+    setToast({ kind, text, id: toastSeq.current })
   }, [])
 
   const tryLock = useCallback((key) => {

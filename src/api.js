@@ -32,8 +32,8 @@ function hostnameOfHost(host) {
   }
 }
 
-export const API_QUERY_FOREIGN = Boolean(
-  API_SOURCE === 'query' &&
+export const API_FOREIGN = Boolean(
+  (API_SOURCE === 'query' || API_SOURCE === 'storage') &&
   API_HOST &&
   // loopback 仅在页面本身也是 loopback 时豁免：非本机页面被 ?api= 指向本机服务同样要确认
   !(
@@ -46,6 +46,10 @@ export const API_QUERY_FOREIGN = Boolean(
     API_HOST !== location.host
   ),
 )
+// 旧名保留为别名：现有调用点的守卫自动覆盖 storage 来源
+export const API_QUERY_FOREIGN = API_FOREIGN
+
+let foreignAcked = false
 
 // ★ API 前缀：所有请求路径都会拼上它。
 //   - 指定了后端地址（query/storage/env）-> "http://host:port/api"
@@ -60,14 +64,19 @@ export const API_BASE = (RESOLVED.base || '') + '/api'
 export const apiUrl = (path) => API_BASE + path
 
 export function confirmForeignApi(actionLabel) {
-  if (!API_QUERY_FOREIGN) return true
+  if (!API_FOREIGN || foreignAcked) return true
   if (typeof window === 'undefined' || typeof window.confirm !== 'function') {
     return false
   }
 
-  return window.confirm(
-    `当前后端地址由 URL 参数 ?api= 指定，目标主机为 ${API_HOST}。${actionLabel}将发送到该主机，请确认这是你信任的后端。是否继续？`,
+  const sourceText = API_SOURCE === 'query'
+    ? '由 URL 参数 ?api= 指定'
+    : '由本机保存的后端地址设置指定'
+  const confirmed = window.confirm(
+    `当前后端地址${sourceText}，目标主机为 ${API_HOST}。${actionLabel}将发送到该主机，请确认这是你信任的后端。是否继续？`,
   )
+  if (confirmed) foreignAcked = true
+  return confirmed
 }
 
 export function clearQueryApi() {
@@ -91,6 +100,38 @@ export function getApiBase() {
 }
 
 async function req(path, options = {}) {
+  // 请求层外域强制：写操作与凭据类请求在未确认外域目标前一律拦截，
+  // 不依赖各调用点记得加确认（DangerConfirm/预检已确认过则 foreignAcked 放行，不重复弹窗）
+  const sensitivePaths = ['/login', '/authv1', '/delivery/list', '/upsert/verify']
+  if (
+    API_FOREIGN &&
+    !foreignAcked &&
+    (options.write === true || sensitivePaths.includes(path))
+  ) {
+    const actionNames = {
+      '/login': '扫码登录凭据',
+      '/authv1': 'Authv1 反查',
+      '/delivery/list': '查询投递清单（携带 keychip）',
+      '/upsert/verify': '回查成绩',
+      '/logout': '登出',
+      '/logout/force': '强制登出',
+      '/upsert': '上传成绩',
+      '/batch/progress': '更新批量进度',
+      '/unlock': '解锁',
+      '/charge/buy': '购买功能票',
+      '/charge/use': '消耗功能票',
+      '/reincarnate': '账号转生',
+      '/config/write': '写入配置',
+      '/delivery/download': '下载投递包',
+    }
+    if (!await confirmForeignApi(actionNames[path] || `请求 ${path}`)) {
+      const err = new Error('已取消：未确认外域后端目标')
+      err.kind = 'aborted'
+      err.code = 'aborted'
+      throw err
+    }
+  }
+
   const controller = new AbortController()
   const externalSignal = options.signal
   const timeoutMs = options.timeoutMs === undefined ? 30000 : Number(options.timeoutMs)
@@ -131,7 +172,10 @@ async function req(path, options = {}) {
       })
     } catch (e) {
       if (timedOut) {
-        const err = new Error(`请求超时：${path}`)
+        const message = options.write
+          ? `请求超时：${path}——结果未知，服务端可能已处理，请先核对状态再重试，切勿直接重复提交`
+          : `请求超时：${path}`
+        const err = new Error(message)
         err.kind = 'timeout'
         err.code = 'timeout'
         throw err
@@ -145,7 +189,12 @@ async function req(path, options = {}) {
 
       // fetch 抛 TypeError = 网络层失败（后端没起 / 地址错 / CORS 被拦）。
       // ★ 必须和 HTTP 错误区分开 —— 前者连服务器都没碰到。
-      const err = new Error('无法连接后端 ' + (API_BASE || '（同源）') + '：' + (e.message || e))
+      const unknownWrite = options.write
+        ? '（写操作结果未知，服务端可能已处理，请先核对再重试）'
+        : ''
+      const err = new Error(
+        '无法连接后端 ' + (API_BASE || '（同源）') + '：' + (e.message || e) + unknownWrite,
+      )
       err.kind = 'network'
       err.code = 'network_error'
       throw err
@@ -157,7 +206,10 @@ async function req(path, options = {}) {
       text = await res.text()
     } catch (e) {
       if (timedOut) {
-        const err = new Error(`请求超时：${path}`)
+        const message = options.write
+          ? `请求超时：${path}——结果未知，服务端可能已处理，请先核对状态再重试，切勿直接重复提交`
+          : `请求超时：${path}`
+        const err = new Error(message)
         err.kind = 'timeout'
         err.code = 'timeout'
         throw err
@@ -245,43 +297,45 @@ export const api = {
     req('/login', {
       method: 'POST',
       body: { qr, pull_snapshot: pullSnapshot },
-      timeoutMs: 180000,
+      timeoutMs: 0,
+      write: true,
     }),
-  logout: (continueSession = false) => req('/logout', { method: 'POST', body: { continue_session: continueSession } }),
-  forceLogout: () => req('/logout/force', { method: 'POST', body: {} }),
+  logout: (continueSession = false) => req('/logout', { method: 'POST', body: { continue_session: continueSession }, timeoutMs: 0, write: true }),
+  forceLogout: () => req('/logout/force', { method: 'POST', body: {}, timeoutMs: 0, write: true }),
   continueLogin: () =>
     req('/login', {
       method: 'POST',
       body: { qr: '', pull_snapshot: false, is_continue: true },
-      timeoutMs: 180000,
+      timeoutMs: 0,
+      write: true,
     }),
 
-  upsert: (payload) => req('/upsert', { method: 'POST', body: payload, timeoutMs: 120000 }),
+  upsert: (payload) => req('/upsert', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
   verifyPlays: (plays, userId) => req('/upsert/verify', { method: 'POST', body: { plays, user_id: userId || 0 }, timeoutMs: 120000 }),
   batchProgress: () => req('/batch/progress'),
-  updateBatchProgress: (progress) => req('/batch/progress', { method: 'POST', body: progress }),
-  unlock: (payload) => req('/unlock', { method: 'POST', body: payload, timeoutMs: 120000 }),
+  updateBatchProgress: (progress) => req('/batch/progress', { method: 'POST', body: progress, timeoutMs: 0, write: true }),
+  unlock: (payload) => req('/unlock', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
 
   chargeList: () => req('/charge/list', { method: 'POST', body: {} }),
-  chargeBuy: (payload) => req('/charge/buy', { method: 'POST', body: payload, timeoutMs: 60000 }),
-  chargeUse: (payload) => req('/charge/use', { method: 'POST', body: payload, timeoutMs: 60000 }),
+  chargeBuy: (payload) => req('/charge/buy', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
+  chargeUse: (payload) => req('/charge/use', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
 
   snapshot: () => req('/snapshot', { timeoutMs: 60000 }),
   snapshots: () => req('/snapshots', { timeoutMs: 60000 }),
   savedSnapshot: (userId) => req('/snapshot/' + userId, { timeoutMs: 60000 }),
 
-  reincarnate: (payload) => req('/reincarnate', { method: 'POST', body: payload, timeoutMs: 300000 }),
+  reincarnate: (payload) => req('/reincarnate', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
 
   getConfig: () => req('/config'),
-  writeConfig: (payload) => req('/config/write', { method: 'POST', body: payload }),
-  authv1: (keychip) => req('/authv1', { method: 'POST', body: { keychip } }),
+  writeConfig: (payload) => req('/config/write', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
+  authv1: (keychip) => req('/authv1', { method: 'POST', body: { keychip }, timeoutMs: 0, write: true }),
 
   deriveScore: (payload) => req('/score/derive', { method: 'POST', body: payload, timeoutMs: 60000 }),
   chartInfo: (payload) => req('/score/chart', { method: 'POST', body: payload }),
 
-  deliveryList: (payload) => req('/delivery/list', { method: 'POST', body: payload }),
+  deliveryList: (payload) => req('/delivery/list', { method: 'POST', body: payload, timeoutMs: 60000 }),
   deliveryDownload: (payload) =>
-    req('/delivery/download', { method: 'POST', body: payload, timeoutMs: 180000 }),
+    req('/delivery/download', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
 }
 
 // ---- SSE 日志流 -----------------------------------------------------------
