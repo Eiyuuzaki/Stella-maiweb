@@ -18,6 +18,13 @@ export async function ensureNotifyPermission() {
 }
 
 export function pushNotify(title, body) {
+  let enabled = false
+  try {
+    enabled = localStorage.getItem('stella-notify') === '1'
+  } catch {
+    enabled = false
+  }
+  if (!enabled) return
   if (!notifySupported() || Notification.permission !== 'granted') return
   if (!document.hidden) return
   try {

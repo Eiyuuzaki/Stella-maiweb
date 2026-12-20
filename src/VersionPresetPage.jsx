@@ -7,6 +7,7 @@ import { useApp } from './store.jsx'
 import { CHART_LEVELS, VERSIONS, chartsForVersion, versionLogo } from './versionCharts.js'
 import { judgesForDx, randomDxForStar } from './dxStars.js'
 import { ensureNotifyPermission, pushNotify } from './notify.js'
+import { badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
 
 const TYPES = [
   { id: 'standard', label: '标准谱' },
@@ -18,6 +19,17 @@ const STARS = [0, 1, 2, 3, 4, 5]
 const QUEUE_KEY = 'stella-version-queue-v1'
 const STATUS_LABEL = { pending: '待跑', running: '上传中', done: '已完成', error: '失败' }
 const STATUS_COLOR = { pending: 'text.secondary', running: 'primary.main', done: 'success.main', error: 'error.main' }
+
+// 模块级防并发：同一时间只允许一个批量上传流程
+let activeRunToken = null
+function acquireRun() {
+  if (activeRunToken) return null
+  activeRunToken = {}
+  return activeRunToken
+}
+function releaseRun(token) {
+  if (activeRunToken === token) activeRunToken = null
+}
 
 // 达成率 -> 评级编号（协议值，13=SSS+ 为上限）
 // ★ 不传的话后端走 config 默认 PLAY_SCORE_RANK=0（D）、PLAY_IS_CLEAR=false，
@@ -64,9 +76,23 @@ function Choice({ label, selected, onClick }) {
   )
 }
 
+function clampAchievement(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return 0
+  return Math.min(101, Math.max(0, n))
+}
+
+function toInt(value, min, max, fallback = 0) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
 function randomAchievement(min, max) {
-  const low = Math.round(Math.min(min, max) * 10000)
-  const high = Math.round(Math.max(min, max) * 10000)
+  const a = clampAchievement(min)
+  const b = clampAchievement(max)
+  const low = Math.round(Math.min(a, b) * 10000)
+  const high = Math.round(Math.max(a, b) * 10000)
   return (low + Math.floor(Math.random() * (high - low + 1))) / 10000
 }
 
@@ -85,10 +111,12 @@ function anomalyReason(row) {
   const pct = achv / 10000
   const expect = rankOf(pct)
   if (pct >= 97 && rank === 0) return `达成率 ${pct.toFixed(4)}% 却是 D 评级`
-  if (expect >= 8 && rank !== expect && rank < 8) {
+  if (pct >= 97 && rank !== expect) {
     return `评级不符：达成率 ${pct.toFixed(4)}% 应为 ${expect}，实际 ${rank}`
   }
   if (pct >= 101 && combo !== 4) return `达成率 101% 但徽章不是 AP+`
+  if (combo === 4 && pct < 101) return `徽章为 AP+ 但达成率不足 101%`
+  if (combo === 3 && pct < 100) return `徽章为 AP 但达成率不足 100%`
   return null
 }
 
@@ -103,13 +131,126 @@ function musicRows(snapshot) {
   return flat
 }
 
+function effectiveComboStatus(target, combo, zero) {
+  if (zero) return 0
+  if (target >= 101) return 4
+  return Math.min(Math.max(0, Math.trunc(Number(combo) || 0)), 3)
+}
+
+function planRow(chart, { target, dx, combo, sync, zero }) {
+  const t = zero ? 0 : clampAchievement(target)
+  const theory = chart.total * 3
+  let d = zero ? 0 : Math.min(theory, Math.max(0, Math.trunc(Number(dx) || 0)))
+  if (!zero && t >= 101) d = theory
+  const comboStatus = effectiveComboStatus(t, combo, zero)
+  const syncStatus = zero ? 0 : Math.min(5, Math.max(0, Math.trunc(Number(sync) || 0)))
+  const judges = zero ? zeroJudges(chart.notes, chart.type) : judgesForDx(chart.notes, d, chart.type)
+  const errors = [
+    ...badgeJudgeErrors(judges, comboStatus),
+    ...achievementJudgeErrors(t, judges, chart.total),
+  ]
+  return { ...chart, target: t, dx: d, comboStatus, syncStatus, judges, errors, zeroOut: !!zero }
+}
+
+function buildPlay(row, offset) {
+  return {
+    music_id: row.musicId,
+    music_level: row.level,
+    achievement: Math.round(row.target * 10000),
+    score_rank: rankOf(row.target),
+    is_clear: row.target >= 80,
+    combo_status: row.comboStatus,
+    sync_status: row.syncStatus,
+    deluxscore: row.dx,
+    total_combo: row.total,
+    max_combo: row.zeroOut ? 0 : row.total,
+    max_sync: row.zeroOut ? 0 : row.total,
+    total_sync: row.zeroOut ? 0 : row.total,
+    track_no: offset + 1,
+    judge_counts: row.judges,
+  }
+}
+
+async function safeBatchProgress(progress) {
+  try {
+    await api.updateBatchProgress(progress)
+  } catch {
+    /* 进度上报失败不阻断上传 */
+  }
+}
+
 function loadQueue() {
   try {
     const saved = JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]')
+    if (!Array.isArray(saved)) return []
     // 上次中断的"上传中"任务回到待跑 —— 跳过逻辑会自动补传剩余的
-    return Array.isArray(saved)
-      ? saved.map((t) => ({ ...t, status: t.status === 'running' ? 'pending' : t.status }))
-      : []
+    return saved.map((t) => {
+      if (!t || typeof t !== 'object' || Array.isArray(t)) return null
+      if (!Number.isFinite(t.versionId) || !Number.isFinite(t.level)) return null
+      if (t.type !== 'standard' && t.type !== 'dx') return null
+
+      const minAchievement = clampAchievement(t.minAchievement)
+      const maxAchievement = clampAchievement(t.maxAchievement)
+      const stars = toInt(t.stars, 0, 5, 0)
+      const combo = toInt(t.combo, 0, 4, 0)
+      const sync = toInt(t.sync, 0, 5, 0)
+      const status = t.status === 'running'
+        ? 'pending'
+        : (['pending', 'done', 'error'].includes(t.status) ? t.status : 'pending')
+      const id = typeof t.id === 'string'
+        ? t.id
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const versionTitle = typeof t.versionTitle === 'string' ? t.versionTitle : ''
+      const typeLabel = typeof t.typeLabel === 'string' ? t.typeLabel : ''
+      const levelLabel = typeof t.levelLabel === 'string' ? t.levelLabel : ''
+      const estNum = Number(t.estBatches)
+      const estBatches = Number.isFinite(estNum) && estNum > 0 ? estNum : 0
+      const onlyAnomaly = Boolean(t.onlyAnomaly)
+      const zeroOut = Boolean(t.zeroOut) || onlyAnomaly
+      const overwrite = Boolean(t.overwrite)
+
+      let planned = null
+      if (Array.isArray(t.planned)) {
+        const rows = t.planned.map((r) => {
+          if (!r || typeof r !== 'object' || Array.isArray(r)) return null
+          if (!Number.isFinite(r.musicId) || !Number.isFinite(r.level)
+            || !Number.isFinite(r.target) || !Number.isFinite(r.dx)) return null
+          const target = clampAchievement(r.target)
+          const comboStatus = (r.comboStatus === undefined || r.comboStatus === null)
+            ? combo
+            : toInt(r.comboStatus, 0, 4, combo)
+          const syncStatus = (r.syncStatus === undefined || r.syncStatus === null)
+            ? sync
+            : toInt(r.syncStatus, 0, 5, sync)
+          return { ...r, musicId: r.musicId, level: r.level, target, dx: r.dx, comboStatus, syncStatus }
+        }).filter(Boolean)
+        planned = rows.length ? rows : null
+      }
+
+      const userId = Number.isFinite(t.userId) ? t.userId : null
+
+      return {
+        versionId: t.versionId,
+        level: t.level,
+        type: t.type,
+        minAchievement,
+        maxAchievement,
+        stars,
+        combo,
+        sync,
+        status,
+        id,
+        versionTitle,
+        typeLabel,
+        levelLabel,
+        estBatches,
+        zeroOut,
+        overwrite,
+        onlyAnomaly,
+        planned,
+        userId,
+      }
+    }).filter(Boolean)
   } catch {
     return []
   }
@@ -140,32 +281,103 @@ export default function VersionPresetPage() {
   // 只处理异常成绩：仅对"评级与达成率矛盾"的谱面归零，正常成绩不动
   const [onlyAnomaly, setOnlyAnomaly] = React.useState(false)
   // 任务完成系统推送（浏览器通知，切后台才弹）
-  const [pushOn, setPushOn] = React.useState(() => localStorage.getItem('stella-notify') === '1')
+  const [pushOn, setPushOn] = React.useState(() => {
+    try {
+      return localStorage.getItem('stella-notify') === '1'
+    } catch {
+      return false
+    }
+  })
   const setPush = async (on) => {
     if (on && !(await ensureNotifyPermission())) {
       notify('error', '浏览器拒绝了通知权限，请在地址栏权限设置里允许')
       return
     }
-    localStorage.setItem('stella-notify', on ? '1' : '0')
+    try {
+      localStorage.setItem('stella-notify', on ? '1' : '0')
+    } catch {
+      // 忽略存储失败
+    }
     setPushOn(on)
   }
+
+  // 快照状态机
+  const [snapshotStatus, setSnapshotStatus] = React.useState('idle')
+  const [snapshotError, setSnapshotError] = React.useState('')
+  const [snapshotUserId, setSnapshotUserId] = React.useState(null)
+  const snapshotReqRef = React.useRef(0)
+  const snapshotUserIdRef = React.useRef(null)
+  const cancelledRef = React.useRef(false)
+
+  React.useEffect(() => {
+    cancelledRef.current = false
+    return () => { cancelledRef.current = true }
+  }, [])
 
   const selected = VERSIONS.find((v) => v.id === versionId) || VERSIONS[0]
   const charts = chartsForVersion(versionId, { type, levels: [level] })
   const levelLabel = CHART_LEVELS.find((item) => item.id === level)?.label || ''
-  const maxAllowsApp = Number(maxAchievement) >= 101
+
+  // 钳制派生
+  const clampedMin = clampAchievement(minAchievement)
+  const clampedMax = clampAchievement(maxAchievement)
+  const effectiveHigh = Math.max(clampedMin, clampedMax)
+  const maxAllowsApp = effectiveHigh >= 101
+  const rangeAdjusted = Number(minAchievement) !== clampedMin || Number(maxAchievement) !== clampedMax || clampedMin > clampedMax
 
   React.useEffect(() => {
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue))
+    if (combo === 4 && !maxAllowsApp) setCombo(3)
+  }, [combo, maxAllowsApp])
+
+  React.useEffect(() => {
+    try {
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(queue))
+    } catch {
+      // 忽略存储失败
+    }
   }, [queue])
 
+  const loadSnapshot = React.useCallback(async (userId) => {
+    if (!userId) {
+      setSnapshot(null)
+      setSnapshotStatus('idle')
+      setSnapshotUserId(null)
+      setSnapshotError('')
+      return
+    }
+    const req = ++snapshotReqRef.current
+    // 换账号时先清旧账号快照，避免旧成绩残留参与预览
+    if (snapshotUserIdRef.current !== userId) setSnapshot(null)
+    snapshotUserIdRef.current = userId
+    setSnapshotStatus('loading')
+    setSnapshotUserId(userId)
+    try {
+      const out = await api.snapshot()
+      if (cancelledRef.current || snapshotReqRef.current !== req) return
+      setSnapshot(out.result?.nodes || null)
+      setSnapshotStatus('ready')
+      setSnapshotError('')
+    } catch (err) {
+      if (cancelledRef.current || snapshotReqRef.current !== req) return
+      setSnapshotStatus('error')
+      setSnapshotError(err.message || '没有读到账号快照')
+    }
+  }, [])
+
   React.useEffect(() => {
-    if (!session?.user_id) return undefined
-    let stop = false
-    api.snapshot().then((out) => { if (!stop) setSnapshot(out.result?.nodes || null) })
-      .catch((err) => { if (!stop) setPreviewError(err.message || '没有读到账号快照') })
-    return () => { stop = true }
-  }, [session?.user_id])
+    if (!session?.user_id) {
+      // 登出清快照
+      snapshotUserIdRef.current = null
+      setSnapshot(null)
+      setSnapshotStatus('idle')
+      setSnapshotUserId(null)
+      setSnapshotError('')
+      return
+    }
+    loadSnapshot(session.user_id)
+  }, [session?.user_id, loadSnapshot])
+
+  const snapshotReady = snapshotStatus === 'ready' && snapshotUserId === session?.user_id && !!session?.user_id
 
   // 存整条记录（达成率 + scoreRank 等），异常检查要用
   const existingRows = React.useMemo(() => {
@@ -178,221 +390,318 @@ export default function VersionPresetPage() {
     for (const [key, row] of existingRows) map.set(key, Number(row.achievement) || 0)
     return map
   }, [existingRows])
-  const preview = React.useMemo(() => charts.map((chart) => {
+
+  // 模式切换
+  const toggleZeroOut = () => {
+    const next = !zeroOut
+    setZeroOut(next)
+    if (!next) setOnlyAnomaly(false)
+  }
+  const toggleOnlyAnomaly = () => {
+    const next = !onlyAnomaly
+    setOnlyAnomaly(next)
+    if (next) setZeroOut(true)
+  }
+
+  // 两段式预览：先算随机目标与动作，再套 combo/sync 生成 planRow
+  const baseRows = React.useMemo(() => charts.map((chart) => {
     const key = `${chart.musicId}:${chart.level}`
     const row = existingRows.get(key)
     const anomaly = anomalyReason(row)
-    // 归零模式：一律以达成率 0 覆盖（伪清除），不做随机、不跳过
-    const target = zeroOut ? 0 : randomAchievement(Number(minAchievement) || 0, Number(maxAchievement) || 0)
+    const zero = zeroOut || onlyAnomaly
+    const target = zero ? 0 : randomAchievement(clampedMin, clampedMax)
+    const dx = zero ? 0 : randomDxForStar(stars, chart.total)
     const stored = existing.get(key)
-    // 异常处理模式：只动判定为异常的那些，正常成绩一律跳过（保护自己打过的）
-    let action = zeroOut || overwrite || stored == null || stored < Math.round(target * 10000) ? '上传' : '跳过'
+    let action = zero || overwrite || stored == null || stored < Math.round(target * 10000) ? '上传' : '跳过'
     if (onlyAnomaly) action = anomaly ? '上传' : '跳过'
-    return {
-      ...chart, target, action, stored, anomaly,
-      dx: zeroOut || (onlyAnomaly && anomaly) ? 0 : randomDxForStar(stars, chart.total),
-    }
+    return { ...chart, target, dx, action, stored, anomaly }
     // 随机值只在筛选或分数范围变化时重新生成，普通重绘不能改变它。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [versionId, type, level, minAchievement, maxAchievement, stars, existing, existingRows, overwrite, zeroOut, onlyAnomaly])
-  const anomalyCount = preview.filter((row) => row.anomaly).length
-  const uploadCount = preview.filter((row) => row.action === '上传').length
-  const uploads = preview.filter((row) => row.action === '上传')
-  const pendingCount = queue.filter((task) => task.status === 'pending').length
+  }), [versionId, type, level, clampedMin, clampedMax, stars, existing, existingRows, overwrite, zeroOut, onlyAnomaly])
 
+  const preview = React.useMemo(() => baseRows.map((row) => ({
+    ...planRow(row, { target: row.target, dx: row.dx, combo, sync, zero: zeroOut || onlyAnomaly }),
+    action: row.action,
+    stored: row.stored,
+    anomaly: row.anomaly,
+  })), [baseRows, combo, sync, zeroOut, onlyAnomaly])
+
+  const anomalyCount = preview.filter((row) => row.anomaly).length
+  const uploads = snapshotReady ? preview.filter((row) => row.action === '上传') : []
+  const uploadCount = uploads.length
+  const invalidUploads = uploads.filter((row) => row.errors.length > 0)
+  const canSubmit = snapshotReady && uploadCount > 0 && invalidUploads.length === 0
+  const pendingCount = queue.filter((task) => task.status === 'pending').length
   // 单曲/单版本立即上传（不走队列）
   async function startUpload() {
-    if (!session?.logged_in || !uploads.length || running || queueRunning) return
+    if (!session?.logged_in || !canSubmit || running || queueRunning) return
+    const token = acquireRun()
+    if (!token) {
+      setPreviewError('上一轮上传尚未结束，请稍候再试')
+      return
+    }
+    let continued = false
+    let uploadedAny = false
+    let previous = []
     setRunning(true)
     setDoneCount(0)
     setRunTotal(uploads.length)
-    let previous = []
     try {
       for (let index = 0; index < uploads.length; index += 4) {
+        if (cancelledRef.current) return
         const batch = uploads.slice(index, index + 4)
         const message = `正在上传 ${index + 1}–${index + batch.length} / ${uploads.length}`
         setProgress(message)
-        await api.updateBatchProgress({ running: true, done: index, total: uploads.length, message })
+        await safeBatchProgress({ running: true, done: index, total: uploads.length, message })
+        if (cancelledRef.current) return
         await api.upsert({
-          plays: batch.map((chart, offset) => ({
-            music_id: chart.musicId,
-            music_level: chart.level,
-            achievement: Math.round(chart.target * 10000),
-            score_rank: rankOf(chart.target),
-            is_clear: chart.target >= 80,
-            combo_status: chart.target >= 101 ? 4 : combo,
-            sync_status: sync,
-            deluxscore: chart.dx,
-            total_combo: chart.total,
-            max_combo: zeroOut ? 0 : chart.total,
-            max_sync: chart.total,
-            total_sync: chart.total,
-            track_no: offset + 1,
-            judge_counts: zeroOut
-              ? zeroJudges(chart.notes, chart.type)
-              : judgesForDx(chart.notes, chart.dx, chart.type),
-          })),
+          plays: batch.map((row, offset) => buildPlay(row, offset)),
           confirm: true,
           verify_landing: false,
-          overwrite_scores: overwrite || zeroOut,
+          overwrite_scores: overwrite || zeroOut || onlyAnomaly,
         })
+        uploadedAny = true
+        if (cancelledRef.current) return
         if (previous.length) {
           // 回查是尽力而为：失败（如已登出）不阻断收尾上报
           try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ }
         }
-        previous = batch.map((chart) => ({
-          music_id: chart.musicId,
-          music_level: chart.level,
-          achievement: Math.round(chart.target * 10000),
+        previous = batch.map((row) => ({
+          music_id: row.musicId,
+          music_level: row.level,
+          achievement: Math.round(row.target * 10000),
         }))
+        if (cancelledRef.current) return
         // 每批结束都 type1 登出 + 续关（回查需要活动会话）；运行结束后统一 type4 释放
         await api.logout(true)
+        continued = true
         await new Promise((resolve) => setTimeout(resolve, 3000))
+        if (cancelledRef.current) return
         await api.continueLogin()
-        await refreshStatus()
+        if (cancelledRef.current) return
+        await refreshStatus().catch(() => {})
+        if (cancelledRef.current) return
         setDoneCount(index + batch.length)
       }
+      if (cancelledRef.current) return
       // 最后一局的延迟回查：在续关后的新会话里查（Get 需要活动会话）
-      if (previous.length) { try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ } }
+      if (previous.length) {
+        try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ }
+      }
       setDoneCount(uploads.length)
       setProgress(`完成 ${uploads.length} 首`)
       pushNotify('Stella 上传完成', `${selected?.title || ''} ${uploads.length} 首`)
-      await api.updateBatchProgress({ running: false, done: uploads.length, total: uploads.length, message: `完成 ${uploads.length} 首` })
-      // 全部收尾完成，释放账号（释放后必须刷新前端登录状态）
-      await api.logout(false)
+      await safeBatchProgress({ running: false, done: uploads.length, total: uploads.length, message: `完成 ${uploads.length} 首` })
     } catch (err) {
-      setPreviewError(err.message || '批量上传失败')
-      // 出错也要解除顶栏的"运行中"状态，否则胶囊会永远停在最后一批
-      await api.updateBatchProgress({ running: false, done: 0, total: 0, message: `上传失败：${err.message || '未知错误'}` }).catch(() => {})
-      // 中断时会话留在服务器上，尽力释放
-      try { await api.logout(false) } catch { /* 已释放或失败则忽略 */ }
+      if (!cancelledRef.current) {
+        setPreviewError(err.message || '批量上传失败')
+        await safeBatchProgress({ running: false, done: 0, total: 0, message: `上传失败：${err.message || '未知错误'}` })
+      }
     } finally {
-      await refreshStatus().catch(() => {})
-      setRunning(false)
+      if (!cancelledRef.current) {
+        // 先在会话仍活动时重拉快照（释放后会话已结束，再拉只会误报失败）；释放后登出 effect 会清快照
+        if (uploadedAny) await loadSnapshot(session?.user_id)
+        if (continued) {
+          try { await api.logout(false) } catch { /* 已释放或失败则忽略 */ }
+        }
+        await refreshStatus().catch(() => {})
+        setRunning(false)
+      }
+      releaseRun(token)
     }
   }
 
   // 队列：跑一个任务（一批 4 首的分批循环），返回供下一任务回查的 previous
-  async function runTask(task, qi, previous, uploadedKeys) {
-    const charts = chartsForVersion(task.versionId, { type: task.type, levels: [task.level] })
-    const uploads = []
-    for (const chart of charts) {
-      const target = zeroOut ? 0 : randomAchievement(Number(task.minAchievement) || 0, Number(task.maxAchievement) || 0)
-      const key = `${chart.musicId}:${chart.level}`
-      const stored = uploadedKeys.has(key) ? Infinity : existing.get(key)
-      if (zeroOut || overwrite || stored == null || stored < Math.round(target * 10000)) {
-        uploads.push({ ...chart, target, dx: zeroOut ? 0 : randomDxForStar(task.stars, chart.total) })
+  async function runTask(task, qi, previous, uploadedKeys, roundState) {
+    const zero = !!(task.zeroOut || task.onlyAnomaly)
+    const overwriteTask = !!(task.overwrite || zero)
+    const rows = []
+    if (Array.isArray(task.planned) && task.planned.length) {
+      const chartMap = new Map(
+        chartsForVersion(task.versionId, { type: task.type, levels: [task.level] })
+          .map((c) => [`${c.musicId}:${c.level}`, c])
+      )
+      for (const p of task.planned) {
+        const chart = chartMap.get(`${p.musicId}:${p.level}`)
+        if (!chart) continue
+        const key = `${p.musicId}:${p.level}`
+        if (uploadedKeys.has(key)) continue
+        if (task.onlyAnomaly && !anomalyReason(existingRows.get(key))) continue
+        rows.push(planRow(chart, {
+          target: p.target,
+          dx: p.dx,
+          combo: p.comboStatus ?? task.combo,
+          sync: p.syncStatus ?? task.sync,
+          zero,
+        }))
+      }
+    } else {
+      const charts = chartsForVersion(task.versionId, { type: task.type, levels: [task.level] })
+      for (const chart of charts) {
+        const target = zero
+          ? 0
+          : randomAchievement(clampAchievement(task.minAchievement), clampAchievement(task.maxAchievement))
+        const key = `${chart.musicId}:${chart.level}`
+        const stored = uploadedKeys.has(key) ? Infinity : existing.get(key)
+        if (task.onlyAnomaly) {
+          if (!anomalyReason(existingRows.get(key))) continue
+        } else if (!(zero || overwriteTask || stored == null || stored < Math.round(target * 10000))) {
+          continue
+        }
+        rows.push(planRow(chart, {
+          target,
+          dx: zero ? 0 : randomDxForStar(task.stars, chart.total),
+          combo: task.combo,
+          sync: task.sync,
+          zero,
+        }))
       }
     }
+    const invalid = rows.filter((r) => r.errors.length)
+    if (invalid.length) {
+      throw new Error(`任务含 ${invalid.length} 首判定/徽章不一致，已阻断：${invalid[0].errors.join('；')}`)
+    }
     setDoneCount(0)
-    setRunTotal(uploads.length)
-    if (!uploads.length) {
+    setRunTotal(rows.length)
+    if (!rows.length) {
       setProgress(`队列 ${qi + 1} · ${task.versionTitle}：全部跳过，无需上传`)
       return previous
     }
-    for (let index = 0; index < uploads.length; index += 4) {
-      const batch = uploads.slice(index, index + 4)
-      const message = `队列 ${qi + 1} · ${task.versionTitle} · 上传 ${index + 1}–${index + batch.length} / ${uploads.length}`
+    for (let index = 0; index < rows.length; index += 4) {
+      if (cancelledRef.current) return previous
+      const batch = rows.slice(index, index + 4)
+      const message = `队列 ${qi + 1} · ${task.versionTitle} · 上传 ${index + 1}–${index + batch.length} / ${rows.length}`
       setProgress(message)
-      await api.updateBatchProgress({ running: true, done: index, total: uploads.length, message })
+      await safeBatchProgress({ running: true, done: index, total: rows.length, message })
+      if (cancelledRef.current) return previous
       await api.upsert({
-        plays: batch.map((chart, offset) => ({
-          music_id: chart.musicId,
-          music_level: chart.level,
-          achievement: Math.round(chart.target * 10000),
-          score_rank: rankOf(chart.target),
-          is_clear: chart.target >= 80,
-          combo_status: chart.target >= 101 ? 4 : task.combo,
-          sync_status: task.sync,
-          deluxscore: chart.dx,
-          total_combo: chart.total,
-          max_combo: zeroOut ? 0 : chart.total,
-          max_sync: chart.total,
-          total_sync: chart.total,
-          track_no: offset + 1,
-          judge_counts: zeroOut
-            ? zeroJudges(chart.notes, chart.type)
-            : judgesForDx(chart.notes, chart.dx, chart.type),
-        })),
+        plays: batch.map((row, offset) => buildPlay(row, offset)),
         confirm: true,
         verify_landing: false,
-        overwrite_scores: overwrite || zeroOut,
+        overwrite_scores: overwriteTask,
       })
-      if (previous.length) await api.verifyPlays(previous)
-      previous = batch.map((chart) => ({
-        music_id: chart.musicId,
-        music_level: chart.level,
-        achievement: Math.round(chart.target * 10000),
+      roundState.uploadedAny = true
+      if (cancelledRef.current) return previous
+      if (previous.length) {
+        try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ }
+      }
+      previous = batch.map((row) => ({
+        music_id: row.musicId,
+        music_level: row.level,
+        achievement: Math.round(row.target * 10000),
       }))
-      for (const chart of batch) uploadedKeys.add(`${chart.musicId}:${chart.level}`)
+      for (const row of batch) uploadedKeys.add(`${row.musicId}:${row.level}`)
+      if (cancelledRef.current) return previous
       // 每批都 type1 登出 + 续关；释放由队列收尾统一 type4
       await api.logout(true)
+      roundState.continued = true
       await new Promise((resolve) => setTimeout(resolve, 3000))
+      if (cancelledRef.current) return previous
       await api.continueLogin()
-      await refreshStatus()
+      if (cancelledRef.current) return previous
+      await refreshStatus().catch(() => {})
+      if (cancelledRef.current) return previous
       setDoneCount(index + batch.length)
     }
+    if (cancelledRef.current) return previous
     // 最后一批的延迟回查在续关后的新会话里进行（Get 需要活动会话）
-    if (previous.length) { try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ } }
+    if (previous.length) {
+      try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ }
+    }
     return previous
   }
 
   function addToQueue() {
-    if (running || queueRunning || !uploadCount) return
+    if (running || queueRunning || !canSubmit) return
     setQueue((q) => [...q, {
-      id: `${Date.now()}`,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       versionId,
       versionTitle: selected?.title || '',
       type,
       typeLabel: TYPES.find((item) => item.id === type)?.label || '',
       level,
       levelLabel,
-      minAchievement,
-      maxAchievement,
+      minAchievement: clampedMin,
+      maxAchievement: clampedMax,
       stars,
       combo,
       sync,
+      zeroOut,
+      overwrite,
+      onlyAnomaly,
+      userId: session?.user_id ?? null,
+      planned: uploads.map((r) => ({
+        musicId: r.musicId,
+        level: r.level,
+        target: r.target,
+        dx: r.dx,
+        comboStatus: r.comboStatus,
+        syncStatus: r.syncStatus,
+      })),
       estBatches: Math.ceil(uploadCount / 4),
       status: 'pending',
     }])
   }
 
   async function startQueue() {
-    if (!session?.logged_in || queueRunning || running) return
+    if (!session?.logged_in || queueRunning || running || !snapshotReady) return
     const tasks = queue.filter((task) => task.status === 'pending')
     if (!tasks.length) return
+    // 入队时绑定的账号与当前登录账号不一致时阻断，避免把 A 账号的计划发到 B 账号
+    if (tasks.some((task) => task.userId != null && task.userId !== session?.user_id)) {
+      setPreviewError('队列中有其他账号的任务，已阻断执行；请删除该任务或切回原账号')
+      return
+    }
+    const token = acquireRun()
+    if (!token) {
+      setPreviewError('上一轮上传尚未结束，请稍候再试')
+      return
+    }
+    let currentTaskId = null
+    let previous = []
+    const roundState = { continued: false, uploadedAny: false }
+    const uploadedKeys = new Set()
     setQueueRunning(true)
     setDoneCount(0)
     setPreviewError('')
-    const uploadedKeys = new Set()
-    let previous = []
-    let completedAll = false
     try {
       for (let qi = 0; qi < tasks.length; qi++) {
+        if (cancelledRef.current) return
         const task = tasks[qi]
+        currentTaskId = task.id
         setQueue((q) => q.map((t) => (t.id === task.id ? { ...t, status: 'running' } : t)))
-        previous = await runTask(task, qi, previous, uploadedKeys)
+        previous = await runTask(task, qi, previous, uploadedKeys, roundState)
+        if (cancelledRef.current) return
         setQueue((q) => q.map((t) => (t.id === task.id ? { ...t, status: 'done' } : t)))
         if (tasks.length > 1) {
           pushNotify(`Stella 任务 ${qi + 1}/${tasks.length} 完成`, `${task.versionTitle} · ${task.typeLabel} · ${task.levelLabel}`)
         }
       }
-      completedAll = true
       setProgress(`队列完成：${tasks.length} 个任务`)
       pushNotify('Stella 队列完成', `${tasks.length} 个任务全部上传完毕`)
-      await api.updateBatchProgress({ running: false, done: 1, total: 1, message: `队列完成（${tasks.length} 个任务）` })
+      await safeBatchProgress({ running: false, done: 1, total: 1, message: `队列完成（${tasks.length} 个任务）` })
     } catch (err) {
-      setPreviewError(err.message || '队列任务失败，已停止后续任务')
-      pushNotify('Stella 队列中断', err.message || '未知错误')
-      await api.updateBatchProgress({ running: false, done: 0, total: 0, message: `队列中断：${err.message || '未知错误'}` }).catch(() => {})
+      if (!cancelledRef.current) {
+        if (currentTaskId) {
+          setQueue((q) => q.map((t) => (t.id === currentTaskId ? { ...t, status: 'error' } : t)))
+        }
+        setPreviewError(err.message || '队列任务失败，已停止后续任务')
+        pushNotify('Stella 队列中断', err.message || '未知错误')
+        await safeBatchProgress({ running: false, done: 0, total: 0, message: `队列中断：${err.message || '未知错误'}` })
+      }
     } finally {
-      // 收尾统一释放账号（成功/失败都要；此时会话在最后一次续关上）
-      try { await api.logout(false) } catch { /* 忽略 */ }
-      await refreshStatus().catch(() => {})
-      setQueueRunning(false)
+      if (!cancelledRef.current) {
+        // 先在会话仍活动时重拉快照，再按续关标志决定是否释放
+        if (roundState.uploadedAny) await loadSnapshot(session?.user_id)
+        if (roundState.continued) {
+          try { await api.logout(false) } catch { /* 忽略 */ }
+        }
+        await refreshStatus().catch(() => {})
+        setQueueRunning(false)
+      }
+      releaseRun(token)
     }
   }
-
   return (
     <Stack spacing={2}>
       <Section
@@ -414,6 +723,26 @@ export default function VersionPresetPage() {
             <NumField label="最低达成率" value={minAchievement} onChange={setMinAchievement} sx={{ maxWidth: 180 }} />
             <NumField label="最高达成率" value={maxAchievement} onChange={setMaxAchievement} sx={{ maxWidth: 180 }} />
           </Stack>
+          {rangeAdjusted && (
+            <Alert severity="warning" sx={{ py: 0.5 }}>
+              <Typography sx={{ fontSize: 13 }}>
+                {`达成率范围已按 0–101% 钳制${clampedMin > clampedMax ? '（最低/最高已自动交换）' : ''}，实际使用 ${Math.min(clampedMin, clampedMax)}–${Math.max(clampedMin, clampedMax)}%`}
+              </Typography>
+            </Alert>
+          )}
+          {snapshotStatus === 'loading' && (
+            <Alert severity="info">正在读取账号快照，读取完成前不能上传/入队…</Alert>
+          )}
+          {snapshotStatus === 'error' && (
+            <Alert severity="error">
+              <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap">
+                <Typography sx={{ fontSize: 13 }}>
+                  {`账号快照读取失败：${snapshotError}。已阻断上传/入队，避免按空快照全量重传。`}
+                </Typography>
+                <Button size="small" onClick={() => loadSnapshot(session?.user_id)}>重试读取快照</Button>
+              </Stack>
+            </Alert>
+          )}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
             {COMBOS.map((label, index) => (
               <Choice key={label} label={label} selected={combo === index} onClick={() => setCombo(index === 4 && !maxAllowsApp ? combo : index)} />
@@ -436,7 +765,7 @@ export default function VersionPresetPage() {
             </Typography>
           </Stack>
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice label="归零（伪清除）" selected={zeroOut} onClick={() => { setZeroOut(!zeroOut); if (!zeroOut) setOverwrite(true) }} />
+            <Choice label="归零（伪清除）" selected={zeroOut} onClick={toggleZeroOut} />
             <Typography sx={{ fontSize: 13, color: zeroOut ? 'error.main' : 'text.secondary' }}>
               {zeroOut
                 ? '⚠️ 全部谱面将以 0 分覆盖：记录仍在、游戏里显示 0.0000% D，不可撤销'
@@ -447,11 +776,13 @@ export default function VersionPresetPage() {
             <Choice
               label={`只清异常成绩${anomalyCount ? `（${anomalyCount}）` : ''}`}
               selected={onlyAnomaly}
-              onClick={() => { setOnlyAnomaly(!onlyAnomaly); if (!onlyAnomaly) setZeroOut(true) }}
+              onClick={toggleOnlyAnomaly}
             />
             <Typography sx={{ fontSize: 13, color: anomalyCount ? 'warning.main' : 'text.secondary' }}>
               {anomalyCount === 0
-                ? (session?.logged_in ? '本难度没有检测到异常成绩' : '登录后扫描本难度的异常成绩')
+                ? (session?.logged_in
+                  ? (snapshotReady ? '本难度没有检测到异常成绩' : '快照未就绪，异常扫描待快照')
+                  : '登录后扫描本难度的异常成绩')
                 : `检测到 ${anomalyCount} 首异常：只归零这些，你自己打过的正常成绩不动`}
             </Typography>
           </Stack>
@@ -473,14 +804,29 @@ export default function VersionPresetPage() {
               </Typography>
             </Alert>
           )}
+          {invalidUploads.length > 0 && (
+            <Alert severity="error">
+              <Typography sx={{ fontSize: 13 }}>
+                {`有 ${invalidUploads.length} 首判定/徽章/达成率不一致，已阻断提交：`}
+                {invalidUploads.slice(0, 3).map((r, idx) => (
+                  <span key={`${r.musicId}:${r.level ?? idx}`}>
+                    {`#${r.musicId} ${r.title}：${r.errors.join('；')}`}
+                    {idx < Math.min(invalidUploads.length, 3) - 1 ? '　' : ''}
+                  </span>
+                ))}
+              </Typography>
+            </Alert>
+          )}
           <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>
-            {`${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 将上传 ${uploadCount} 张 · 跳过 ${preview.length - uploadCount} 张 · 分 ${Math.ceil(uploadCount / 4)} 局`}
+            {snapshotReady
+              ? `${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 将上传 ${uploadCount} 张 · 跳过 ${preview.length - uploadCount} 张 · 分 ${Math.ceil(uploadCount / 4)} 局`
+              : `${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 快照未就绪，暂不能判断跳过/上传`}
           </Typography>
           <Stack direction="row" spacing={1.5} useFlexGap flexWrap="wrap">
-            <Button variant="contained" disabled={!session?.logged_in || !uploadCount || running || queueRunning} onClick={startUpload}>
+            <Button variant="contained" disabled={!session?.logged_in || !uploadCount || running || queueRunning || !snapshotReady || invalidUploads.length > 0} onClick={startUpload}>
               {running ? '上传中…' : `立即上传 ${uploadCount} 首`}
             </Button>
-            <Button variant="outlined" disabled={running || queueRunning || !uploadCount} onClick={addToQueue}>
+            <Button variant="outlined" disabled={running || queueRunning || !uploadCount || !snapshotReady || invalidUploads.length > 0} onClick={addToQueue}>
               加入队列
             </Button>
           </Stack>
@@ -513,12 +859,18 @@ export default function VersionPresetPage() {
                     {`${index + 1}. ${task.versionTitle} · ${task.typeLabel} · ${task.levelLabel} · ★${task.stars}`}
                   </Typography>
                   <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>
-                    {`${task.minAchievement}–${task.maxAchievement}% · 约 ${task.estBatches} 局`}
+                    {`${task.minAchievement}–${task.maxAchievement}% · 约 ${task.estBatches} 局 · ${task.onlyAnomaly ? '只清异常' : task.zeroOut ? '归零' : task.overwrite ? '覆盖' : '普通'} · ${COMBOS[task.combo] ?? ''}/${SYNCS[task.sync] ?? ''}`}
                   </Typography>
                 </Box>
                 <Typography sx={{ fontSize: 13, color: STATUS_COLOR[task.status] || 'text.secondary', whiteSpace: 'nowrap' }}>
                   {STATUS_LABEL[task.status] || task.status}
                 </Typography>
+                {task.status === 'error' && (
+                  <Button size="small" disabled={queueRunning || running}
+                    onClick={() => { setQueue((q) => q.map((t) => (t.id === task.id ? { ...t, status: 'pending' } : t))); setPreviewError('') }}>
+                    重试
+                  </Button>
+                )}
                 <Button size="small" color="error" disabled={queueRunning || running}
                   onClick={() => setQueue((q) => q.filter((t) => t.id !== task.id))}>
                   删除
@@ -526,7 +878,7 @@ export default function VersionPresetPage() {
               </Stack>
             ))}
             <Stack direction="row" spacing={1.5} alignItems="center">
-              <Button variant="contained" disabled={!session?.logged_in || queueRunning || running || pendingCount === 0} onClick={startQueue}>
+              <Button variant="contained" disabled={!session?.logged_in || queueRunning || running || pendingCount === 0 || !snapshotReady} onClick={startQueue}>
                 {queueRunning ? '队列上传中…' : `开始上传队列（${pendingCount} 个任务）`}
               </Button>
               <Button disabled={queueRunning || running} onClick={() => setQueue([])}>
