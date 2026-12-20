@@ -557,8 +557,8 @@ export default function UpsertPage() {
     if (noMiss) combo = 1
     if (noMiss && noGood) combo = 2
     if (noMiss && noGood && noGreat) combo = 3
-    // AP+ 须全 CP 且达成率 101%：无绝赞谱面全 CP 只有 100%，仍为 AP
-    if (allCP && achv > 100) combo = 4
+    // AP+ 须全 CP 且达成率约为 101%。
+    if (allCP && achv >= 101 - 0.001) combo = 4
     const judgeTotal = boxes.reduce((sum, box) => sum + sumBox(box), 0)
     setJudge({
       tap: toUi(m.tap), hold: toUi(m.hold), slide: toUi(m.slide),
@@ -642,8 +642,8 @@ export default function UpsertPage() {
     }
     const achv = achvPct
     const combo = Number(form.combo_status) || 0
-    if (combo === 3 && achv < 99) {
-      if (!silent) notify('error', '通关徽章为 AP 但达成率低于 99% —— 先改徽章或达成率再分配')
+    if (combo === 3 && achv < 100.5) {
+      if (!silent) notify('error', '通关徽章为 AP 但达成率低于 100.5% —— 先改徽章或达成率再分配')
       return
     }
 
@@ -681,17 +681,21 @@ export default function UpsertPage() {
       // AP：无 Great 以下，CP/P 混搭（按达成率给 CP 比例）
       for (const k of Object.keys(alloc)) {
         const n = alloc[k]
-        const cp = Math.round(n * Math.max(0, Math.min(1, (achv - 99) / 2 + 0.5)))
+        const cp = Math.min(n, Math.max(0, Math.round(n * (achv - 100.5) * 2)))
         next[k].CriticalPerfect = Math.min(cp, n)
         next[k].Perfect = n - next[k].CriticalPerfect
       }
-      // (100,101) 全 CP 被共享校验拦截（全 CP 只接受 100/101 精确值）：保证至少 1 个 Perfect
-      if (achv > 100 && achv < 101
-          && Object.values(next).every((row) => row.Perfect === 0)) {
-        const donor = Object.keys(next).reduce((a, b) =>
-          next[b].CriticalPerfect > next[a].CriticalPerfect ? b : a)
-        next[donor].CriticalPerfect -= 1
-        next[donor].Perfect += 1
+      if (achv < 101 && alloc.break > 0 && next.break.Perfect === 0) {
+        const donor = Object.keys(next).find((key) => next[key].Perfect > 0)
+        if (donor) {
+          next[donor].Perfect -= 1
+          next[donor].CriticalPerfect += 1
+          next.break.CriticalPerfect -= 1
+          next.break.Perfect += 1
+        } else {
+          next.break.CriticalPerfect -= 1
+          next.break.Perfect += 1
+        }
       }
     } else {
       // FC / FC+ / 无：用「Great 数量」表达失分（达成率越低 Great 越多）
@@ -770,8 +774,8 @@ export default function UpsertPage() {
 
     const combo = Number(f.combo_status) || 0
     if (combo === 3 || combo === 4) {
-      if (achv != null && achv < 990000) {
-        errs.push(`通关徽章选了 AP/AP+，但达成率只有 ${(achv / 10000).toFixed(4)}% —— 需 ≥ 99%（无 Great 以下才可能 AP）`)
+      if (achv != null && achv < 1005000) {
+        errs.push(`通关徽章选了 AP/AP+，但达成率只有 ${(achv / 10000).toFixed(4)}% —— 需 ≥ 100.5%`)
       }
       if (combo === 4 && achv !== 1010000) {
         errs.push('通关徽章选了 AP+，但达成率不是 101% —— AP+ 只能是理论值')
@@ -865,8 +869,8 @@ export default function UpsertPage() {
     if (achv != null && achv > 0 && judgeTotal > 0 && missTotal === judgeTotal) {
       errs.push('判定全为 Miss 但达成率大于 0% —— 两者矛盾')
     }
-    if (achv != null && achv < 1000000 && judgeTotal > 0 && nonCpTotal === 0) {
-      errs.push('判定全为 CriticalPerfect 但达成率低于 100% —— 两者矛盾，请反推或修正判定')
+    if (achv != null && Math.abs(achv - 1010000) > 10 && judgeTotal > 0 && nonCpTotal === 0) {
+      errs.push('判定全为 CriticalPerfect 但达成率不是 101% —— 两者矛盾，请反推或修正判定')
     }
 
     // 共享语义校验（C1 scoreValidate.js）：徽章↔判定、达成率↔判定一致性

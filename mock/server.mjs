@@ -567,9 +567,9 @@ async function handleRequest(req, res) {
 
       if (pct >= 101 || total === 0) return matrix
 
-      if (pct > 100) {
-        // 100~101 区间：全 CP 只对应 100/101，中间值须含 Perfect（与前端一致性校验同口径）
-        const perfectTotal = Math.min(total, Math.max(1, Math.round(total * (101 - pct))))
+      if (pct >= 100.5) {
+        // AP 区间按聚合 CP 比例计算 Perfect 数，并按音符物量分配（包含 Break）。
+        const perfectTotal = Math.min(total, Math.max(1, Math.round(total * (101 - pct) * 2)))
         const allocation = allocate(perfectTotal, body.counts)
         for (const key of keys) {
           matrix[key].Perfect = allocation[key]
@@ -578,7 +578,7 @@ async function handleRequest(req, res) {
         return matrix
       }
 
-      const deficit = Math.max(0, (100 - pct) / 100)
+      const deficit = Math.max(0, (100.5 - pct) / 100)
       const missTotal = Math.round(total * deficit * 0.6)
       const greatTotal = Math.round(total * deficit * 0.3)
       const goodTotal = Math.round(total * deficit * 0.1)
@@ -600,6 +600,17 @@ async function handleRequest(req, res) {
       assign('Miss', missTotal)
       assign('Great', greatTotal)
       assign('Good', goodTotal)
+      if (pct < 100.5
+        && total > 0
+        && keys.every((key) => matrix[key].Miss === 0
+          && matrix[key].Great === 0
+          && matrix[key].Good === 0)) {
+        const key = keys.find((name) => matrix[name].CriticalPerfect > 0)
+        if (key) {
+          matrix[key].CriticalPerfect -= 1
+          matrix[key].Great += 1
+        }
+      }
       return matrix
     }
 

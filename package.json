@@ -10,7 +10,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "mock": "node mock/server.mjs"
+    "mock": "node mock/server.mjs",
+    "test": "node --test tools/ap-score.test.mjs"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",

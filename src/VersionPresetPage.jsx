@@ -116,7 +116,7 @@ function anomalyReason(row) {
   }
   if (pct >= 101 && combo !== 4) return `达成率 101% 但徽章不是 AP+`
   if (combo === 4 && pct < 101) return `徽章为 AP+ 但达成率不足 101%`
-  if (combo === 3 && pct < 99) return `徽章为 AP 但达成率不足 99%`
+  if (combo === 3 && pct < 100.5) return `徽章为 AP 但达成率不足 100.5%`
   return null
 }
 
@@ -144,11 +144,24 @@ function planRow(chart, { target, dx, combo, sync, zero }) {
   const theory = chart.total * 3
   let d = zero ? 0 : Math.min(theory, Math.max(0, Math.trunc(Number(dx) || 0)))
   if (!zero && t >= 101) d = theory
-  // (100,101) 全 CP 被共享校验拦截（全 CP 只接受 100/101 精确值）：留 1 个 Perfect 的 DX 余量
-  if (!zero && t > 100 && t < 101 && theory > 0 && d >= theory) d = theory - 1
+  if (!zero && t >= 100.5 && t < 101) {
+    const perfects = Math.min(chart.total, Math.max(
+      1,
+      Math.round(chart.total * (101 - t) * 2),
+    ))
+    d = theory - perfects
+  } else if (!zero && t < 100.5 && chart.total > 0) {
+    d = Math.min(d, Math.max(0, chart.total * 2 - 1))
+  }
   const comboStatus = effectiveComboStatus(t, combo, zero)
   const syncStatus = zero ? 0 : Math.min(5, Math.max(0, Math.trunc(Number(sync) || 0)))
-  const judges = zero ? zeroJudges(chart.notes, chart.type) : judgesForDx(chart.notes, d, chart.type)
+  const judges = zero
+    ? zeroJudges(chart.notes, chart.type)
+    : judgesForDx(chart.notes, d, chart.type, t)
+  if (!zero) {
+    d = Object.values(judges).reduce((sum, row) => sum
+      + row.CriticalPerfect * 3 + row.Perfect * 2 + row.Great, 0)
+  }
   const aggJudges = aggregateJudges(judges)
   const errors = [
     ...badgeJudgeErrors(aggJudges, comboStatus),

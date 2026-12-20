@@ -4,9 +4,8 @@
 // 规则依据：FC 不允许 Miss，FC+ 不允许 Good 以下；AP 不允许 Great 以下。
 // 仓内 AP+ 语义是无 Great 以下且绝赞全 CP（UpsertPage applyDerived），但聚合入参
 // 没有 Break 分项，无法核验绝赞全 CP，因此这里只核验到 AP 层，Break 分项留给持有矩阵的调用方。
-// 达成率校验依据：101% 是理论值且「101 只可能是全 CP」（UpsertPage 理论值约束注释）；
-// AP（无 Great 以下）需达成率至少 99%（validateForm 现有门槛）；无 Break 谱面全 CP 为
-// 100.00%，聚合入参无法区分有无 Break，所以全 CP 接受 100 或 101 两个精确值，容差 0.001。
+// AP 达成率范围为 100.5% 到 101%；全 Perfect 为 100.5%，全 CP 为 101%。
+// 聚合 CP 比例口径为 achv = 100.5 + 0.5 * (CP / 总物量)。
 // 判定聚合缺少音符类型权重，无法精确复算达成率；除下列确定不可能的组合外，采用保守原则不报错。
 
 const JUDGE_KEYS = ['criticalPerfect', 'perfect', 'great', 'good', 'miss']
@@ -140,18 +139,27 @@ export function achievementJudgeErrors(achievementPct, j, totalCombo) {
     errors.push('101% 达成率只可能是全 CP 判定')
   }
 
-  if (allCriticalPerfect
-    && Math.abs(achievementPct - 100) > 0.001
-    && Math.abs(achievementPct - 101) > 0.001) {
-    errors.push('全 CP 判定的达成率必须约为 100% 或 101%')
+  if (allCriticalPerfect && Math.abs(achievementPct - 101) > 0.001) {
+    errors.push('全 CP 判定的达成率必须约为 101%')
+  }
+
+  const allPerfect = totalCombo > 0
+    && values.criticalPerfect === 0
+    && values.perfect === totalCombo
+    && values.great === 0
+    && values.good === 0
+    && values.miss === 0
+
+  if (allPerfect && Math.abs(achievementPct - 100.5) > 0.001) {
+    errors.push('全 Perfect 判定的达成率必须约为 100.5%')
   }
 
   if (values.great === 0
     && values.good === 0
     && values.miss === 0
     && values.perfect > 0
-    && (achievementPct < 99 || achievementPct >= 101)) {
-    errors.push('AP 档判定的达成率必须至少为 99% 且低于 101%')
+    && (achievementPct < 100.5 || achievementPct >= 101)) {
+    errors.push('AP 档判定的达成率必须至少为 100.5% 且低于 101%')
   }
 
   if (achievementPct <= 0.001 && !allMiss) {
