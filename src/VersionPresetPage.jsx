@@ -348,6 +348,8 @@ export default function VersionPresetPage() {
 
   const loadSnapshot = React.useCallback(async (userId) => {
     if (!userId) {
+      // 作废在途请求：登出后旧账号快照晚到不得复活（6666api DS1214 核对）
+      snapshotReqRef.current += 1
       setSnapshot(null)
       setSnapshotStatus('idle')
       setSnapshotUserId(null)
@@ -359,6 +361,7 @@ export default function VersionPresetPage() {
     if (snapshotUserIdRef.current !== userId) setSnapshot(null)
     snapshotUserIdRef.current = userId
     setSnapshotStatus('loading')
+    setSnapshotError('')
     setSnapshotUserId(userId)
     try {
       const out = await api.snapshot()
@@ -375,7 +378,8 @@ export default function VersionPresetPage() {
 
   React.useEffect(() => {
     if (!session?.user_id) {
-      // 登出清快照
+      // 登出清快照，并作废在途请求防旧账号快照晚到复活
+      snapshotReqRef.current += 1
       snapshotUserIdRef.current = null
       setSnapshot(null)
       setSnapshotStatus('idle')
@@ -446,12 +450,15 @@ export default function VersionPresetPage() {
     if (!session?.logged_in || !canSubmit || running || queueRunning) return
     // ?api= 指向第三方主机时，写操作前二次确认目标（MF-01）
     if (API_QUERY_FOREIGN && !(await confirmForeignApi('批量上传成绩'))) return
+    // 确认框期间状态可能变化（登出/快照失效/卸载），重新校验（6666api DS1214 核对）
+    if (!session?.logged_in || !canSubmit || running || queueRunning || cancelledRef.current) return
     const token = acquireRun()
     if (!token) {
       setPreviewError('上一轮上传尚未结束，请稍候再试')
       return
     }
     let continued = false
+    let logoutAttempted = false
     let uploadedAny = false
     let previous = []
     setRunning(true)
@@ -484,6 +491,7 @@ export default function VersionPresetPage() {
         }))
         if (cancelledRef.current) return
         // 每批结束都 type1 登出 + 续关（回查需要活动会话）；运行结束后统一 type4 释放
+        logoutAttempted = true
         await api.logout(true)
         continued = true
         await new Promise((resolve) => setTimeout(resolve, 3000))
@@ -512,7 +520,8 @@ export default function VersionPresetPage() {
       if (!cancelledRef.current) {
         // 先在会话仍活动时重拉快照（释放后会话已结束，再拉只会误报失败）；释放后登出 effect 会清快照
         if (uploadedAny) await loadSnapshot(session?.user_id)
-        if (continued) {
+        // logout(true) 已尝试但未完成续关时也要尽力释放，避免会话悬在续关态
+        if (continued || logoutAttempted) {
           try { await api.logout(false) } catch { /* 已释放或失败则忽略 */ }
         }
         await refreshStatus().catch(() => {})
@@ -604,6 +613,7 @@ export default function VersionPresetPage() {
       for (const row of batch) uploadedKeys.add(`${row.musicId}:${row.level}`)
       if (cancelledRef.current) return previous
       // 每批都 type1 登出 + 续关；释放由队列收尾统一 type4
+      roundState.logoutAttempted = true
       await api.logout(true)
       roundState.continued = true
       await new Promise((resolve) => setTimeout(resolve, 3000))
@@ -665,6 +675,7 @@ export default function VersionPresetPage() {
     }
     // ?api= 指向第三方主机时，写操作前二次确认目标（MF-01）
     if (API_QUERY_FOREIGN && !(await confirmForeignApi('队列批量上传成绩'))) return
+    if (!session?.logged_in || queueRunning || running || !snapshotReady || cancelledRef.current) return
     const token = acquireRun()
     if (!token) {
       setPreviewError('上一轮上传尚未结束，请稍候再试')
@@ -672,7 +683,7 @@ export default function VersionPresetPage() {
     }
     let currentTaskId = null
     let previous = []
-    const roundState = { continued: false, uploadedAny: false }
+    const roundState = { continued: false, logoutAttempted: false, uploadedAny: false }
     const uploadedKeys = new Set()
     setQueueRunning(true)
     setDoneCount(0)
@@ -706,7 +717,7 @@ export default function VersionPresetPage() {
       if (!cancelledRef.current) {
         // 先在会话仍活动时重拉快照，再按续关标志决定是否释放
         if (roundState.uploadedAny) await loadSnapshot(session?.user_id)
-        if (roundState.continued) {
+        if (roundState.continued || roundState.logoutAttempted) {
           try { await api.logout(false) } catch { /* 忽略 */ }
         }
         await refreshStatus().catch(() => {})
