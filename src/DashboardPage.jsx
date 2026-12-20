@@ -21,7 +21,7 @@ import WarningAmberIcon from '@mui/icons-material/WarningAmber'
 import CheckCircleIcon from '@mui/icons-material/CheckCircle'
 import ErrorIcon from '@mui/icons-material/Error'
 import HourglassEmptyIcon from '@mui/icons-material/HourglassEmpty'
-import { useApp } from './store.jsx'
+import { useApp, useLogs } from './store.jsx'
 import { StatusChip } from './components.jsx'
 import { API_BASE, API_SOURCE_LABELS } from './api.js'
 import { useProfiles } from './profiles.js'
@@ -65,7 +65,8 @@ const ACTIONS = [
 ]
 
 export default function DashboardPage() {
-  const { session, health, logs, streamState, setPage } = useApp()
+  const { session, health, setPage } = useApp()
+  const { logs, streamState } = useLogs()
   const { profiles, active } = useProfiles()
 
   const machine = session?.machine || {}

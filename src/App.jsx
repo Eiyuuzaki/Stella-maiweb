@@ -1,6 +1,6 @@
 import React from 'react'
 import {
-  AppBar, Avatar, Box, Chip, Container, Divider, Drawer, IconButton, List,
+  AppBar, Avatar, Box, Button, Chip, Container, Divider, Drawer, IconButton, List,
   ListItemButton, ListItemIcon, ListItemText, Snackbar, Alert, Toolbar,
   Tooltip, Typography, LinearProgress, Badge, Stack,
 } from '@mui/material'
@@ -17,8 +17,10 @@ import LightModeIcon from '@mui/icons-material/LightMode'
 import DarkModeIcon from '@mui/icons-material/DarkMode'
 import DashboardIcon from '@mui/icons-material/Dashboard'
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
-import { AppProvider, useApp } from './store.jsx'
-import { api } from './api.js'
+import { AppProvider, useApp, useLogs } from './store.jsx'
+import {
+  API_HOST, API_QUERY_FOREIGN, clearQueryApi, api,
+} from './api.js'
 import { StatusChip } from './components.jsx'
 import DashboardPage from './DashboardPage.jsx'
 import LoginPage from './LoginPage.jsx'
@@ -52,7 +54,8 @@ const PAGES = [
 ]
 
 function Shell() {
-  const { session, toast, busy, mode, toggleMode, page, setPage, streamState, logs } = useApp()
+  const { session, toast, busy, mode, toggleMode, page, setPage, clearToast } = useApp()
+  const { streamState } = useLogs()
   const [navOpen, setNavOpen] = React.useState(false)
   const [showUserId, setShowUserId] = React.useState(false)
   const [batchProgress, setBatchProgress] = React.useState(null)
@@ -256,6 +259,25 @@ function Shell() {
           {busy && <LinearProgress color="secondary" />}
         </AppBar>
 
+        {API_QUERY_FOREIGN && (
+          <Alert
+            severity="warning"
+            sx={{ borderRadius: 0 }}
+            action={
+              <Button
+                size="small"
+                color="inherit"
+                onClick={clearQueryApi}
+                sx={{ whiteSpace: 'nowrap' }}
+              >
+                移除 ?api=
+              </Button>
+            }
+          >
+            当前后端目标主机为 {API_HOST}，由 URL 参数 ?api= 指定；登录凭据与写操作将发送到该主机。
+          </Alert>
+        )}
+
         <Container maxWidth="xl" sx={{ py: 3, px: { xs: 2, sm: 3 }, flex: 1, overflowX: 'hidden' }}>
           <Comp />
         </Container>
@@ -266,9 +288,17 @@ function Shell() {
         open={!!toast}
         autoHideDuration={toast?.kind === 'error' ? 8000 : 4000}
         anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
-        onClose={() => undefined}
+        onClose={(event, reason) => {
+          if (reason === 'clickaway') return
+          clearToast()
+        }}
       >
-        <Alert severity={toast?.kind || 'info'} variant="filled" sx={{ width: '100%' }}>
+        <Alert
+          severity={toast?.kind || 'info'}
+          variant="filled"
+          sx={{ width: '100%' }}
+          onClose={clearToast}
+        >
           {toast?.text}
         </Alert>
       </Snackbar>

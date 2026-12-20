@@ -22,8 +22,8 @@ export function randomDxForStar(star, totalNotes) {
   return min + Math.floor(Math.random() * (max - min + 1))
 }
 
-// 101% 要求全部 Break 保持 Critical Perfect。非 Break 的 Critical Perfect
-// 与 Perfect 基础分相同，所以只把非 Break 降成 Perfect 来落到目标 DX 分。
+// 101% 要求全部 Break 保持 Critical Perfect。按判定档位逐级降档，
+// 每次降档使 DX 减 1；先处理非 Break，再处理 Break，以保留 Break 的 CP。
 export function judgesForDx(notes, targetDx, type) {
   const names = ['tap', 'hold', 'slide', 'touch', 'break']
   const counts = Object.fromEntries(names.map((name) => [
@@ -33,18 +33,30 @@ export function judgesForDx(notes, targetDx, type) {
   const theory = total * 3
   const dx = Math.min(theory, Math.max(0, Number(targetDx) || 0))
   let perfects = theory - dx
-  const judges = {}
-  for (const name of names) {
-    const count = counts[name]
-    const perfect = name === 'break' ? 0 : Math.min(count, perfects)
-    perfects -= perfect
-    judges[name] = {
-      CriticalPerfect: count - perfect,
-      Perfect: perfect,
+  const judges = Object.fromEntries(names.map((name) => [
+    name,
+    {
+      CriticalPerfect: counts[name],
+      Perfect: 0,
       Great: 0,
       Good: 0,
       Miss: 0,
+    },
+  ]))
+
+  const downgrade = (from, to) => {
+    for (const name of ['tap', 'hold', 'slide', 'touch', 'break']) {
+      const moved = Math.min(judges[name][from], perfects)
+      judges[name][from] -= moved
+      judges[name][to] += moved
+      perfects -= moved
     }
   }
+
+  downgrade('CriticalPerfect', 'Perfect')
+  downgrade('Perfect', 'Great')
+  downgrade('Great', 'Good')
+  downgrade('Good', 'Miss')
+
   return judges
 }

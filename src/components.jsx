@@ -11,7 +11,10 @@ import HourglassEmptyIcon from '@mui/icons-material/HourglassEmpty'
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import WarningAmberIcon from '@mui/icons-material/WarningAmber'
 import { useApp } from './store.jsx'
-import { api, API_BASE, API_SOURCE, API_SOURCE_LABELS, setApiBase } from './api.js'
+import {
+  API_BASE, API_HOST, API_QUERY_FOREIGN, API_SOURCE, API_SOURCE_LABELS,
+  clearQueryApi, confirmForeignApi, setApiBase,
+} from './api.js'
 import { SOURCE_LABELS } from './apibase.js'
 
 // 后端连接设置 —— 严格按 MD3 规范的实现。
@@ -22,7 +25,7 @@ import { SOURCE_LABELS } from './apibase.js'
 //   3. 输入区：Outlined Text Field + Filled Button(40/全圆角) + Text Button，12px 间距居中
 //   4. 帮助区：surface-variant 圆角块包裹 + mt 24px，body-small on-surface-variant
 export function BackendPanel() {
-  const { health, act, mode } = useApp()
+  const { health, act, mode, refreshHealth } = useApp()
   const dark = mode === 'dark'
   const [draft, setDraft] = React.useState('')
   const displayBase = API_BASE === '/api' ? '同源 /api' : API_BASE
@@ -31,7 +34,7 @@ export function BackendPanel() {
   const suspiciousSameOrigin = sameOrigin && health?.ok === false
 
   async function probeNow() {
-    await act(() => api.health(), { refresh: false })
+    await act(() => refreshHealth(), { refresh: false })
   }
 
   return (
@@ -50,6 +53,25 @@ export function BackendPanel() {
           label={ok ? '已连接' : (health?.astral === 'error' ? '后端异常' : '未连通')}
         />
       </Stack>
+
+      {API_QUERY_FOREIGN && (
+        <Alert
+          severity="warning"
+          sx={{ borderRadius: '12px' }}
+          action={
+            <Button
+              size="small"
+              color="inherit"
+              onClick={clearQueryApi}
+              sx={{ whiteSpace: 'nowrap' }}
+            >
+              移除 ?api= 参数
+            </Button>
+          }
+        >
+          当前后端由 URL 参数 ?api= 指定，目标主机 {API_HOST}；扫码登录凭据与全部写操作都会发送到该主机。
+        </Alert>
+      )}
 
       {/* ---- 2. 当前后端行：灰 label → 粗体地址 → Text Button（紧邻地址，12px） ---- */}
       <Stack
@@ -102,8 +124,8 @@ export function BackendPanel() {
         {/* Text Button：与主按钮间 12px（columnGap 保证）、px 12px */}
         <Button
           variant="text"
-          onClick={() => setApiBase('')}
-          disabled={!sameOrigin}
+          onClick={() => API_SOURCE === 'query' ? clearQueryApi() : setApiBase('')}
+          disabled={sameOrigin}
           sx={{ height: 40, px: 1.5, flexShrink: 0 }}
         >
           清除覆盖
@@ -178,19 +200,109 @@ export function BackendPanel() {
   )
 }
 
+const JSON_ESTIMATE_LIMIT = 200000
+
+function estimateJsonSize(data) {
+  let total = 0
+  let approximate = false
+  let stopped = false
+  const visiting = new WeakSet()
+
+  const add = (size) => {
+    if (stopped) return
+    if (total + size > JSON_ESTIMATE_LIMIT) {
+      total = JSON_ESTIMATE_LIMIT
+      approximate = true
+      stopped = true
+      return
+    }
+    total += size
+  }
+
+  const walk = (value) => {
+    if (stopped) return
+
+    if (value === null) {
+      add(4)
+      return
+    }
+
+    const type = typeof value
+    if (type === 'string') {
+      // ★ 不完整序列化字符串，只按字符串长度估算 JSON 引号和转义开销
+      add(value.length + 2)
+      return
+    }
+    if (type === 'number' || type === 'boolean') {
+      add(String(value).length)
+      return
+    }
+    if (type === 'undefined' || type === 'function' || type === 'symbol') {
+      return
+    }
+
+    if (visiting.has(value)) {
+      approximate = true
+      add(0)
+      return
+    }
+
+    visiting.add(value)
+    if (Array.isArray(value)) {
+      add(2)
+      value.forEach((item, index) => {
+        if (index > 0) add(1)
+        walk(item)
+      })
+    } else {
+      const keys = Object.keys(value)
+      add(2)
+      keys.forEach((key, index) => {
+        if (index > 0) add(1)
+        add(key.length + 3)
+        walk(value[key])
+      })
+    }
+    visiting.delete(value)
+  }
+
+  walk(data)
+  return { length: total, approximate }
+}
+
 export function JsonBox({ data, maxHeight = 260, defaultOpen = false }) {
   const { logColors: lc } = useApp()
   const [open, setOpen] = React.useState(defaultOpen)
-  let text
-  try {
-    text = JSON.stringify(data, null, 2)
-  } catch {
-    text = String(data)
-  }
+  const text = React.useMemo(() => {
+    if (!open) return null
+    try {
+      return JSON.stringify(data, null, 2) ?? '（无报文）'
+    } catch {
+      try {
+        return String(data ?? '（无报文）')
+      } catch {
+        return '（无报文）'
+      }
+    }
+  }, [open, data])
+
+  const noPayload = data == null
+    || typeof data === 'function'
+    || typeof data === 'symbol'
+  const estimate = React.useMemo(
+    () => (noPayload ? null : estimateJsonSize(data)),
+    [data, noPayload],
+  )
+  const charCount = open
+    ? text.length.toLocaleString()
+    : estimate
+      ? `${estimate.approximate ? '约' : ''}${estimate.length.toLocaleString()}`
+      : null
+
   return (
     <Box>
       <Button size="small" onClick={() => setOpen((v) => !v)} sx={{ mb: 0.5 }}>
-        {open ? '收起报文' : '展开报文'}（{text.length.toLocaleString()} 字符）
+        {open ? '收起报文' : '展开报文'}{charCount == null ? '' : `（${charCount} 字符）`}
       </Button>
       {open && (
         <Paper
@@ -242,20 +354,20 @@ export function Toggle({ label, checked, onChange, hint }) {
 //   - 父组件的 value 变化（比如反推写入、程序重置）时，若与 draft 数值不同才同步回 draft
 //   这样 "99." / "-" / "0." 这些中间态都留在输入框里，不会被打断。
 export function NumField({ label, value, onChange, hint, allowEmpty = true, ...rest }) {
-  const [draft, setDraft] = React.useState(value ?? '')
+  const [draft, setDraft] = React.useState(String(value ?? ''))
   const focused = React.useRef(false)
 
   // 外部 value 变化时同步（跳过聚焦中的编辑，避免打断用户输入）
   React.useEffect(() => {
     if (focused.current) return
-    const next = value ?? ''
+    const next = value == null ? '' : String(value)
     setDraft(next)
   }, [value])
 
   const handle = (raw) => {
     // 只接受「可选负号 + 数字 + 最多一个小数点」，其余字符忽略
     if (raw !== '' && !/^-?\d*\.?\d*$/.test(raw)) return
-    setDraft(raw)
+    setDraft(String(raw))
 
     if (raw === '') {
       onChange(allowEmpty ? '' : 0)
@@ -280,11 +392,17 @@ export function NumField({ label, value, onChange, hint, allowEmpty = true, ...r
         onFocus={() => { focused.current = true }}
         onBlur={() => {
           focused.current = false
-          // 失焦时把中间态规整掉（"99." → "99"）
-          if (draft === '' || draft === '-' || draft === '.' || draft === '-.') {
-            setDraft(allowEmpty ? '' : 0)
-          } else if (draft.endsWith('.')) {
-            setDraft(draft.slice(0, -1))
+          const current = String(draft)
+          const parentValue = String(value ?? '')
+          // 失焦时把中间态回退为父值，保持显示与提交值一致
+          if (current === '-' || current === '.' || current === '-.') {
+            setDraft(parentValue)
+          } else if (current === '') {
+            setDraft(allowEmpty ? '' : String(value ?? 0))
+          } else if (current.endsWith('.')) {
+            const normalized = String(Number(current.slice(0, -1)))
+            onChange(Number(current.slice(0, -1)))
+            setDraft(normalized)
           }
         }}
         fullWidth
@@ -391,12 +509,46 @@ export function BusyChip({ busy }) {
 export function DangerConfirm({ open, title, body, confirmWord, onCancel, onOk, busy }) {
   const { mode } = useApp()
   const dark = mode === 'dark'
+  const [fired, setFired] = React.useState(false)
+  const firedRef = React.useRef(false)
+  const confirmingRef = React.useRef(false)
+  const wasOpenRef = React.useRef(false)
+
+  React.useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      firedRef.current = false
+      confirmingRef.current = false
+      setFired(false)
+    }
+    wasOpenRef.current = open
+  }, [open])
+
   // 结构化 body：{ main, detail, rows }
   const structured = body && typeof body === 'object'
   const rows = structured ? (body.rows || []) : []
 
+  async function handleOk() {
+    if (busy || firedRef.current || confirmingRef.current) return
+
+    if (API_QUERY_FOREIGN) {
+      confirmingRef.current = true
+      try {
+        const allowed = await confirmForeignApi('此操作')
+        if (!allowed) return
+      } finally {
+        confirmingRef.current = false
+      }
+    }
+
+    firedRef.current = true
+    setFired(true)
+    onOk()
+  }
+
+  const locked = busy || fired || confirmingRef.current
+
   return (
-    <Dialog open={open} onClose={busy ? undefined : onCancel} maxWidth="sm" fullWidth>
+    <Dialog open={open} onClose={locked ? undefined : onCancel} maxWidth="sm" fullWidth>
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1.5, pb: 1 }}>
         <WarningAmberIcon sx={{ color: 'warning.main', fontSize: 26 }} />
         <Typography variant="h6" component="span" sx={{ fontWeight: 600 }}>{title}</Typography>
@@ -435,6 +587,12 @@ export function DangerConfirm({ open, title, body, confirmWord, onCancel, onOk, 
           <DialogContentText sx={{ whiteSpace: 'pre-wrap' }}>{body}</DialogContentText>
         )}
 
+        {API_QUERY_FOREIGN && (
+          <Alert severity="warning" sx={{ mt: 2, borderRadius: '8px' }}>
+            当前操作目标主机为 {API_HOST}，此操作将发送到该主机。
+          </Alert>
+        )}
+
         {/* 警示条：代替原来的输入确认词 —— 明确说"不可撤销"，视觉上红底 */}
         <Alert severity="error" variant="outlined" sx={{ mt: 2, borderRadius: '8px' }}>
           <Typography variant="body2">
@@ -445,14 +603,14 @@ export function DangerConfirm({ open, title, body, confirmWord, onCancel, onOk, 
         </Alert>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2.5 }}>
-        <Button onClick={onCancel} disabled={busy} variant="text" sx={{ minWidth: 96 }}>
+        <Button onClick={onCancel} disabled={locked} variant="text" sx={{ minWidth: 96 }}>
           取消
         </Button>
         <Button
           color="error"
           variant="contained"
-          disabled={busy}
-          onClick={onOk}
+          disabled={locked}
+          onClick={handleOk}
           sx={{ minWidth: 110 }}
         >
           {busy ? '执行中…' : '确认执行'}
@@ -516,4 +674,3 @@ export function Section({ title, subtitle, children, right, compact, fill }) {
     </Paper>
   )
 }
-

@@ -5,7 +5,14 @@
 //
 // ★ 契约见 web/README.md「后端契约」一节。
 
-import { resolveApiBase, LS_KEY, SOURCE_LABELS, normalize } from './apibase.js'
+import {
+  resolveApiBase,
+  LS_KEY,
+  SOURCE_LABELS,
+  normalize,
+  hostOf,
+  isLoopbackHost,
+} from './apibase.js'
 
 const RESOLVED = resolveApiBase({
   search: typeof location !== 'undefined' ? location.search : '',
@@ -15,6 +22,25 @@ const RESOLVED = resolveApiBase({
 
 export const API_SOURCE = RESOLVED.source
 export const API_SOURCE_LABELS = SOURCE_LABELS[RESOLVED.source] || RESOLVED.source
+export const API_HOST = hostOf(RESOLVED.base)
+
+function hostnameOfHost(host) {
+  try {
+    return new URL('http://' + host).hostname
+  } catch {
+    return ''
+  }
+}
+
+export const API_QUERY_FOREIGN = Boolean(
+  API_SOURCE === 'query' &&
+  API_HOST &&
+  !isLoopbackHost(hostnameOfHost(API_HOST)) &&
+  (
+    typeof location === 'undefined' ||
+    API_HOST !== location.host
+  ),
+)
 
 // ★ API 前缀：所有请求路径都会拼上它。
 //   - 指定了后端地址（query/storage/env）-> "http://host:port/api"
@@ -28,11 +54,30 @@ export const API_BASE = (RESOLVED.base || '') + '/api'
 
 export const apiUrl = (path) => API_BASE + path
 
+export function confirmForeignApi(actionLabel) {
+  if (!API_QUERY_FOREIGN) return true
+  if (typeof window === 'undefined' || typeof window.confirm !== 'function') {
+    return false
+  }
+
+  return window.confirm(
+    `当前后端地址由 URL 参数 ?api= 指定，目标主机为 ${API_HOST}。${actionLabel}将发送到该主机，请确认这是你信任的后端。是否继续？`,
+  )
+}
+
+export function clearQueryApi() {
+  if (typeof location === 'undefined') return
+
+  const url = new URL(location.href)
+  url.searchParams.delete('api')
+  location.assign(url.toString())
+}
+
 export function setApiBase(url) {
   const v = normalize(url)
   if (v) localStorage.setItem(LS_KEY, v)
   else localStorage.removeItem(LS_KEY)
-  location.reload()   // 让 EventSource 与所有模块拿到新地址
+  clearQueryApi()
 }
 
 export function getApiBase() {
@@ -40,60 +85,150 @@ export function getApiBase() {
 }
 
 async function req(path, options = {}) {
-  let res
+  const controller = new AbortController()
+  const externalSignal = options.signal
+  const timeoutMs = options.timeoutMs === undefined ? 30000 : Number(options.timeoutMs)
+  let timer = null
+  let timedOut = false
+  let externallyAborted = false
+  let listeningExternal = false
+
+  const abortFromExternal = () => {
+    externallyAborted = true
+    controller.abort()
+  }
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      abortFromExternal()
+    } else {
+      externalSignal.addEventListener('abort', abortFromExternal)
+      listeningExternal = true
+    }
+  }
+
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+  }
+
   try {
-    res = await fetch(API_BASE + path, {
-      method: options.method || 'GET',
-      headers: { 'Content-Type': 'application/json' },
-      body: options.body ? JSON.stringify(options.body) : undefined,
-      signal: options.signal,
-    })
-  } catch (e) {
-    // fetch 抛 TypeError = 网络层失败（后端没起 / 地址错 / CORS 被拦）。
-    // ★ 必须和 HTTP 错误区分开 —— 前者连服务器都没碰到。
-    const err = new Error('无法连接后端 ' + (API_BASE || '（同源）') + '：' + (e.message || e))
-    err.kind = 'network'
-    err.code = 'network_error'
-    throw err
-  }
-  let data = null
-  const text = await res.text()
-  if (text) {
+    let res
     try {
-      data = JSON.parse(text)
-    } catch {
-      data = { raw: text }
+      res = await fetch(API_BASE + path, {
+        method: options.method || 'GET',
+        headers: { 'Content-Type': 'application/json' },
+        body: options.body ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      })
+    } catch (e) {
+      if (timedOut) {
+        const err = new Error(`请求超时：${path}`)
+        err.kind = 'timeout'
+        err.code = 'timeout'
+        throw err
+      }
+      if (externallyAborted) {
+        const err = new Error(`请求已取消：${path}`)
+        err.kind = 'aborted'
+        err.code = 'aborted'
+        throw err
+      }
+
+      // fetch 抛 TypeError = 网络层失败（后端没起 / 地址错 / CORS 被拦）。
+      // ★ 必须和 HTTP 错误区分开 —— 前者连服务器都没碰到。
+      const err = new Error('无法连接后端 ' + (API_BASE || '（同源）') + '：' + (e.message || e))
+      err.kind = 'network'
+      err.code = 'network_error'
+      throw err
+    }
+
+    let data = null
+    let text
+    try {
+      text = await res.text()
+    } catch (e) {
+      if (timedOut) {
+        const err = new Error(`请求超时：${path}`)
+        err.kind = 'timeout'
+        err.code = 'timeout'
+        throw err
+      }
+      if (externallyAborted) {
+        const err = new Error(`请求已取消：${path}`)
+        err.kind = 'aborted'
+        err.code = 'aborted'
+        throw err
+      }
+
+      const err = new Error(`响应读取中断：${path}`)
+      err.kind = 'network'
+      err.code = 'network_error'
+      throw err
+    }
+
+    if (text) {
+      try {
+        data = JSON.parse(text)
+      } catch {
+        data = { raw: text }
+      }
+    }
+
+    if (!res.ok) {
+      // 后端统一错误格式：{ ok:false, code, message }
+      let message = data?.message || `HTTP ${res.status}`
+      // 404 基本意味着「打到了没有该路由的服务器」—— 最常见的原因是
+      // 后端地址配错了（指向了前端自己 / 别的服务）。给一句可操作的提示。
+      if (res.status === 404) {
+        message += `（${API_BASE || '同源'} 上没有 ${path} —— 请检查后端地址）`
+      }
+      if (res.status >= 502) {
+        message += `（无法连接到 ${API_BASE || '同源'}）`
+      }
+      const err = new Error(message)
+      err.kind = 'http'
+      err.code = data?.code
+      err.status = res.status
+      err.payload = data
+      throw err
+    }
+
+    // 200 但不是预期 JSON => 大概率打到了一个返回 HTML 的服务（比如前端静态服务器）
+    if (data?.raw !== undefined && !data?.ok) {
+      const err = new Error(
+        '响应不是 JSON —— ' + (API_BASE || '同源') + path +
+        ' 返回的可能是 HTML 页面。这个地址上跑的不是 Astral 后端')
+      err.kind = 'bad-response'
+      err.status = res.status
+      err.payload = data
+      throw err
+    }
+
+    if (
+      res.status >= 200 &&
+      res.status < 300 &&
+      data &&
+      typeof data === 'object' &&
+      data.ok === false
+    ) {
+      const err = new Error(data.message || '后端返回业务失败（ok=false）')
+      err.kind = 'business'
+      err.code = data.code
+      err.status = res.status
+      err.payload = data
+      throw err
+    }
+
+    return data
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+    if (externalSignal && listeningExternal) {
+      externalSignal.removeEventListener('abort', abortFromExternal)
     }
   }
-  if (!res.ok) {
-    // 后端统一错误格式：{ ok:false, code, message }
-    let message = data?.message || `HTTP ${res.status}`
-    // 404 基本意味着「打到了没有该路由的服务器」—— 最常见的原因是
-    // 后端地址配错了（指向了前端自己 / 别的服务）。给一句可操作的提示。
-    if (res.status === 404) {
-      message += `（${API_BASE || '同源'} 上没有 ${path} —— 请检查后端地址）`
-    }
-    if (res.status >= 502) {
-      message += `（无法连接到 ${API_BASE || '同源'}）`
-    }
-    const err = new Error(message)
-    err.kind = 'http'
-    err.code = data?.code
-    err.status = res.status
-    err.payload = data
-    throw err
-  }
-  // 200 但不是预期 JSON => 大概率打到了一个返回 HTML 的服务（比如前端静态服务器）
-  if (data?.raw !== undefined && !data?.ok) {
-    const err = new Error(
-      '响应不是 JSON —— ' + (API_BASE || '同源') + path +
-      ' 返回的可能是 HTML 页面。这个地址上跑的不是 Astral 后端')
-    err.kind = 'bad-response'
-    err.status = res.status
-    err.payload = data
-    throw err
-  }
-  return data
 }
 
 export const api = {
@@ -101,37 +236,46 @@ export const api = {
   status: () => req('/status'),
 
   login: (qr, pullSnapshot = true) =>
-    req('/login', { method: 'POST', body: { qr, pull_snapshot: pullSnapshot } }),
+    req('/login', {
+      method: 'POST',
+      body: { qr, pull_snapshot: pullSnapshot },
+      timeoutMs: 180000,
+    }),
   logout: (continueSession = false) => req('/logout', { method: 'POST', body: { continue_session: continueSession } }),
   forceLogout: () => req('/logout/force', { method: 'POST', body: {} }),
-  continueLogin: () => req('/login', { method: 'POST', body: { qr: '', pull_snapshot: false, is_continue: true } }),
+  continueLogin: () =>
+    req('/login', {
+      method: 'POST',
+      body: { qr: '', pull_snapshot: false, is_continue: true },
+      timeoutMs: 180000,
+    }),
 
-  upsert: (payload) => req('/upsert', { method: 'POST', body: payload }),
+  upsert: (payload) => req('/upsert', { method: 'POST', body: payload, timeoutMs: 120000 }),
   verifyPlays: (plays, userId) => req('/upsert/verify', { method: 'POST', body: { plays, user_id: userId || 0 } }),
   batchProgress: () => req('/batch/progress'),
   updateBatchProgress: (progress) => req('/batch/progress', { method: 'POST', body: progress }),
-  unlock: (payload) => req('/unlock', { method: 'POST', body: payload }),
+  unlock: (payload) => req('/unlock', { method: 'POST', body: payload, timeoutMs: 120000 }),
 
   chargeList: () => req('/charge/list', { method: 'POST', body: {} }),
-  chargeBuy: (payload) => req('/charge/buy', { method: 'POST', body: payload }),
-  chargeUse: (payload) => req('/charge/use', { method: 'POST', body: payload }),
+  chargeBuy: (payload) => req('/charge/buy', { method: 'POST', body: payload, timeoutMs: 60000 }),
+  chargeUse: (payload) => req('/charge/use', { method: 'POST', body: payload, timeoutMs: 60000 }),
 
-  snapshot: () => req('/snapshot'),
-  snapshots: () => req('/snapshots'),
-  savedSnapshot: (userId) => req('/snapshot/' + userId),
+  snapshot: () => req('/snapshot', { timeoutMs: 60000 }),
+  snapshots: () => req('/snapshots', { timeoutMs: 60000 }),
+  savedSnapshot: (userId) => req('/snapshot/' + userId, { timeoutMs: 60000 }),
 
-  reincarnate: (payload) => req('/reincarnate', { method: 'POST', body: payload }),
+  reincarnate: (payload) => req('/reincarnate', { method: 'POST', body: payload, timeoutMs: 300000 }),
 
   getConfig: () => req('/config'),
   writeConfig: (payload) => req('/config/write', { method: 'POST', body: payload }),
   authv1: (keychip) => req('/authv1', { method: 'POST', body: { keychip } }),
 
-  deriveScore: (payload) => req('/score/derive', { method: 'POST', body: payload }),
+  deriveScore: (payload) => req('/score/derive', { method: 'POST', body: payload, timeoutMs: 60000 }),
   chartInfo: (payload) => req('/score/chart', { method: 'POST', body: payload }),
 
   deliveryList: (payload) => req('/delivery/list', { method: 'POST', body: payload }),
   deliveryDownload: (payload) =>
-    req('/delivery/download', { method: 'POST', body: payload }),
+    req('/delivery/download', { method: 'POST', body: payload, timeoutMs: 180000 }),
 }
 
 // ---- SSE 日志流 -----------------------------------------------------------
@@ -174,10 +318,18 @@ export function subscribeLog(onLine, onStatus, { openTimeoutMs = 12000 } = {}) {
   es.addEventListener('hello', sync)
 
   es.onmessage = (ev) => {
+    let line
     try {
-      onLine(JSON.parse(ev.data))
+      line = JSON.parse(ev.data)
     } catch {
       /* 忽略心跳注释等非 JSON */
+      return
+    }
+
+    try {
+      onLine?.(line)
+    } catch (e) {
+      console.error('日志行处理失败', e)
     }
   }
 

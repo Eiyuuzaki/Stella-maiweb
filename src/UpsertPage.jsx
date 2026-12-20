@@ -12,7 +12,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import { useApp } from './store.jsx'
 import { api } from './api.js'
 import { dxForStar } from './dxStars.js'
-import { badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
+import { aggregateJudges, badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
 import {
   Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip,
 } from './components.jsx'
@@ -812,26 +812,16 @@ export default function UpsertPage() {
     }
 
     // 共享语义校验（C1 scoreValidate.js）：徽章↔判定、达成率↔判定一致性
-    const sharedInput = {
-      form,
-      judge,
-      counts: countsNum,
-      combo_status: combo,
-      comboStatus: combo,
-      sync_status: sync,
-      syncStatus: sync,
-      achievement: form.achievement,
-      achievementPct: achvPct,
-      judgeTotal,
-      totalCombo,
-      maxCombo,
-      missTotal,
-      totalNotes,
+    const aggJudges = aggregateJudges(judge)
+    errs.push(...badgeJudgeErrors(aggJudges, combo))
+    if (achvPct != null) errs.push(...achievementJudgeErrors(achvPct, aggJudges, totalCombo))
+    // AP+ 还要求绝赞全 CP（聚合校验查不到 Break 分项，持有矩阵的本页补查）
+    if (combo === 4) {
+      const br = judge.break || {}
+      const breakNonCp = ['Perfect', 'Great', 'Good', 'Miss']
+        .reduce((s, k) => s + (Number(br[k]) || 0), 0)
+      if (breakNonCp > 0) errs.push('AP+ 要求绝赞全为 CriticalPerfect —— 当前绝赞判定含非 CP')
     }
-    const badgeErrs = badgeJudgeErrors(sharedInput)
-    if (Array.isArray(badgeErrs)) errs.push(...badgeErrs)
-    const achvErrs = achievementJudgeErrors(sharedInput)
-    if (Array.isArray(achvErrs)) errs.push(...achvErrs)
     return errs
   }
 
@@ -883,6 +873,7 @@ export default function UpsertPage() {
           }),
         {
           successText: send ? '已真实上传（不可撤销）' : '预检完成：未发包',
+          lockKey: 'upsert-run',
         },
       )
       // C1 的 api 层对 200+ok:false 抛错，act 抛错路径不会弹成功 toast；

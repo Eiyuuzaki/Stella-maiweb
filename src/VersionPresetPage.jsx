@@ -2,12 +2,12 @@
 import React from 'react'
 import { Alert, Box, Button, LinearProgress, Stack, Typography } from '@mui/material'
 import { NumField, Section } from './components.jsx'
-import { api } from './api.js'
+import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { useApp } from './store.jsx'
 import { CHART_LEVELS, VERSIONS, chartsForVersion, versionLogo } from './versionCharts.js'
 import { judgesForDx, randomDxForStar } from './dxStars.js'
 import { ensureNotifyPermission, pushNotify } from './notify.js'
-import { badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
+import { aggregateJudges, badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
 
 const TYPES = [
   { id: 'standard', label: '标准谱' },
@@ -145,9 +145,10 @@ function planRow(chart, { target, dx, combo, sync, zero }) {
   const comboStatus = effectiveComboStatus(t, combo, zero)
   const syncStatus = zero ? 0 : Math.min(5, Math.max(0, Math.trunc(Number(sync) || 0)))
   const judges = zero ? zeroJudges(chart.notes, chart.type) : judgesForDx(chart.notes, d, chart.type)
+  const aggJudges = aggregateJudges(judges)
   const errors = [
-    ...badgeJudgeErrors(judges, comboStatus),
-    ...achievementJudgeErrors(t, judges, chart.total),
+    ...badgeJudgeErrors(aggJudges, comboStatus),
+    ...achievementJudgeErrors(t, aggJudges, chart.total),
   ]
   return { ...chart, target: t, dx: d, comboStatus, syncStatus, judges, errors, zeroOut: !!zero }
 }
@@ -435,6 +436,8 @@ export default function VersionPresetPage() {
   // 单曲/单版本立即上传（不走队列）
   async function startUpload() {
     if (!session?.logged_in || !canSubmit || running || queueRunning) return
+    // ?api= 指向第三方主机时，写操作前二次确认目标（MF-01）
+    if (API_QUERY_FOREIGN && !(await confirmForeignApi('批量上传成绩'))) return
     const token = acquireRun()
     if (!token) {
       setPreviewError('上一轮上传尚未结束，请稍候再试')
@@ -652,6 +655,8 @@ export default function VersionPresetPage() {
       setPreviewError('队列中有其他账号的任务，已阻断执行；请删除该任务或切回原账号')
       return
     }
+    // ?api= 指向第三方主机时，写操作前二次确认目标（MF-01）
+    if (API_QUERY_FOREIGN && !(await confirmForeignApi('队列批量上传成绩'))) return
     const token = acquireRun()
     if (!token) {
       setPreviewError('上一轮上传尚未结束，请稍候再试')

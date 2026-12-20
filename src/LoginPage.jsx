@@ -1,32 +1,85 @@
 // 扫码登录页 + 会话状态 + 实时日志流。
 import React from 'react'
 import {
-  Alert, Box, Button, Chip, Dialog, DialogActions, DialogContent,
-  DialogContentText, DialogTitle, Grid, Paper, Stack, TextField, Typography,
+  Alert, Box, Button, Chip, Grid, Paper, Stack, TextField, Typography,
   IconButton, Tooltip,
 } from '@mui/material'
 import QrCodeIcon from '@mui/icons-material/QrCode'
 import LogoutIcon from '@mui/icons-material/Logout'
 import DeleteSweepIcon from '@mui/icons-material/DeleteSweep'
-import { useApp, fmtTime } from './store.jsx'
-import { api } from './api.js'
+import { useApp, useLogs, fmtTime } from './store.jsx'
+import {
+  API_HOST, API_QUERY_FOREIGN, clearQueryApi, confirmForeignApi, api,
+} from './api.js'
 import { Section, StatusChip, Toggle, BackendPanel } from './components.jsx'
 import { useProfiles } from './profiles.js'
 import { isScreenCaptureSupported, scanScreen } from './qrcamera.js'
 import MonitorIcon from '@mui/icons-material/Monitor'
 import HourglassEmptyIcon from '@mui/icons-material/HourglassEmpty'
 
+const LogList = React.memo(function LogList({ logs, lc, logRef }) {
+  return (
+    <Paper
+      ref={logRef}
+      variant="outlined"
+      sx={{
+        flex: 1,
+        minHeight: { xs: 340, lg: 380 },
+        overflow: 'auto',
+        p: 1.5,
+        bgcolor: lc.panelBg,
+        borderColor: lc.panelBorder,
+        fontFamily: 'Consolas, "Cascadia Mono", monospace',
+        fontSize: 12,
+        lineHeight: 1.6,
+        borderRadius: '12px',
+      }}
+    >
+      {logs.length === 0 && (
+        <Typography variant="caption" color="text.secondary">
+          （暂无日志 —— 登录或执行操作后这里会实时滚动）
+        </Typography>
+      )}
+      {logs.map((l, i) => (
+        <Box key={i} sx={{ display: 'flex', gap: 1.25 }}>
+          <Box component="span" sx={{ color: lc.time, flexShrink: 0, userSelect: 'none' }}>
+            {fmtTime(l.ts)}
+          </Box>
+          <Box
+            component="span"
+            sx={{
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-all',
+              color: l.text?.startsWith('===') ? lc.banner
+                : l.text?.startsWith('->') ? lc.request
+                : l.text?.startsWith('<-') ? lc.response
+                : l.text?.includes('[错误]') ? lc.error
+                : l.text?.includes('[警告]') ? lc.warn
+                : lc.text,
+            }}
+          >
+            {l.text}
+          </Box>
+        </Box>
+      ))}
+    </Paper>
+  )
+})
+
 export default function LoginPage() {
   const {
-    session, logs, streamState, act, clearLogs, health, busy,
-    logColors: lc, setPage,
+    session, act, busy, logColors: lc, setPage,
   } = useApp()
+  const { logs, streamState, clearLogs } = useLogs()
   const { active: activeProfile } = useProfiles()
 
   const [qr, setQr] = React.useState('')
   const [pullSnapshot, setPullSnapshot] = React.useState(true)
   const [lastResult, setLastResult] = React.useState(null)
+  const [scanning, setScanning] = React.useState(false)
   const logRef = React.useRef(null)
+  const loginRef = React.useRef(false)
+  const scanRef = React.useRef(null)
 
   const machine = session?.machine || {}
   const loggedIn = !!session?.logged_in
@@ -37,13 +90,30 @@ export default function LoginPage() {
     if (el) el.scrollTop = el.scrollHeight
   }, [logs])
 
+  // 扫屏卸载时终止正在进行的屏幕捕获
+  React.useEffect(() => {
+    return () => {
+      scanRef.current?.abort()
+      scanRef.current = null
+    }
+  }, [])
+
   async function doLogin() {
-    if (!qr.trim()) return
-    const out = await act(() => api.login(qr.trim(), pullSnapshot), {
-      successText: '登录成功，会话已就绪',
-    })
-    if (out?.result) setLastResult(out.result)
-    setQr('')
+    if (busy || loginRef.current || !qr.trim()) return
+
+    loginRef.current = true
+    try {
+      const allowed = await confirmForeignApi('扫码登录凭据')
+      if (!allowed) return
+
+      const out = await act(() => api.login(qr.trim(), pullSnapshot), {
+        successText: '登录成功，会话已就绪',
+      })
+      if (out?.result) setLastResult(out.result)
+      setQr('')
+    } finally {
+      loginRef.current = false
+    }
   }
 
   async function doLogout() {
@@ -56,12 +126,14 @@ export default function LoginPage() {
 
   // ---- 扫屏幕（桌面首选）：二维码在微信公众号里，电脑上用微信 PC 版 /
   //      投屏显示后，框选屏幕区域识别。手机端无摄像头需求（码本来就在手机里）。
-  const [scanning, setScanning] = React.useState(false)
   const canScanScreen = isScreenCaptureSupported() && !loggedIn
 
   // 屏幕取景：直接弹浏览器选择器，无需对话框
   async function scanScreenOnce() {
+    if (scanning || scanRef.current) return
+
     const ac = new AbortController()
+    scanRef.current = ac
     setScanning(true)
     try {
       const text = await scanScreen(ac.signal)
@@ -69,10 +141,14 @@ export default function LoginPage() {
     } catch {
       /* 用户取消 */
     } finally {
-      setScanning(false)
+      if (scanRef.current === ac) {
+        scanRef.current = null
+        setScanning(false)
+      }
       ac.abort()
     }
   }
+
   const leftCol = (
     <Stack spacing={2}>
       <Section
@@ -138,6 +214,25 @@ export default function LoginPage() {
           </StatusChip>
         }
       >
+        {API_QUERY_FOREIGN && (
+          <Alert
+            severity="warning"
+            sx={{ mb: 1.5, borderRadius: '12px' }}
+            action={
+              <Button
+                size="small"
+                color="inherit"
+                onClick={clearQueryApi}
+                sx={{ whiteSpace: 'nowrap' }}
+              >
+                移除 ?api= 参数
+              </Button>
+            }
+          >
+            当前扫码登录目标主机为 {API_HOST}，登录凭据将发往该主机。
+          </Alert>
+        )}
+
         {/* ★ 按钮与输入框同高对齐：alignItems 用 flex-start + 输入框带 helper 的高度差
               通过让按钮自带高度 40（TextField small 的实际高度）解决 */}
         <Stack direction="row" alignItems="flex-start" flexWrap="wrap" useFlexGap spacing={1}>
@@ -146,7 +241,12 @@ export default function LoginPage() {
             placeholder="SGWCMAID2610..."
             value={qr}
             onChange={(e) => setQr(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') doLogin() }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !loggedIn) {
+                e.preventDefault()
+                doLogin()
+              }
+            }}
             disabled={loggedIn}
             fullWidth
             sx={{ flex: '1 1 280px', minWidth: 0 }}
@@ -275,50 +375,7 @@ export default function LoginPage() {
               </Stack>
             }
           >
-            <Paper
-              ref={logRef}
-              variant="outlined"
-              sx={{
-                flex: 1,
-                minHeight: { xs: 340, lg: 380 },
-                overflow: 'auto',
-                p: 1.5,
-                bgcolor: lc.panelBg,
-                borderColor: lc.panelBorder,
-                fontFamily: 'Consolas, "Cascadia Mono", monospace',
-                fontSize: 12,
-                lineHeight: 1.6,
-                borderRadius: '12px',
-              }}
-            >
-              {logs.length === 0 && (
-                <Typography variant="caption" color="text.secondary">
-                  （暂无日志 —— 登录或执行操作后这里会实时滚动）
-                </Typography>
-              )}
-              {logs.map((l, i) => (
-                <Box key={i} sx={{ display: 'flex', gap: 1.25 }}>
-                  <Box component="span" sx={{ color: lc.time, flexShrink: 0, userSelect: 'none' }}>
-                    {fmtTime(l.ts)}
-                  </Box>
-                  <Box
-                    component="span"
-                    sx={{
-                      whiteSpace: 'pre-wrap',
-                      wordBreak: 'break-all',
-                      color: l.text?.startsWith('===') ? lc.banner
-                        : l.text?.startsWith('->') ? lc.request
-                        : l.text?.startsWith('<-') ? lc.response
-                        : l.text?.includes('[错误]') ? lc.error
-                        : l.text?.includes('[警告]') ? lc.warn
-                        : lc.text,
-                    }}
-                  >
-                    {l.text}
-                  </Box>
-                </Box>
-              ))}
-            </Paper>
+            <LogList logs={logs} lc={lc} logRef={logRef} />
           </Section>
         </Box>
       </Grid>
@@ -353,4 +410,3 @@ function KV({ label, value, mono }) {
     </Stack>
   )
 }
-

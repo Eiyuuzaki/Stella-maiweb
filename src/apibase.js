@@ -40,6 +40,32 @@ export function normalize(url) {
   return s.replace(/\/+$/, '')
 }
 
+export function hostOf(base) {
+  const value = String(base == null ? '' : base).trim()
+  if (!value) return ''
+
+  try {
+    const url = /^[a-z][a-z\d+.-]*:\/\//i.test(value)
+      ? new URL(value)
+      : new URL(value.startsWith('//') ? value : `//${value}`, 'http://placeholder.invalid')
+    return url.host
+  } catch {
+    return ''
+  }
+}
+
+export function isLoopbackHost(hostname) {
+  let value = String(hostname == null ? '' : hostname).trim().toLowerCase()
+  if (value.startsWith('[') && value.endsWith(']')) {
+    value = value.slice(1, -1)
+  }
+
+  return value === 'localhost' ||
+    value === '127.0.0.1' ||
+    value === '::1' ||
+    value.endsWith('.localhost')
+}
+
 // 只接受看起来像后端地址的值：空 / 单斜杠 / 纯空白都视为「未指定」，
 // 让它继续往下回落，而不是变成一个畸形的 base。
 function usable(url) {
