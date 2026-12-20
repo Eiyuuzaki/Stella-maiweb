@@ -1,9 +1,10 @@
 // 通用小组件：结果 JSON 查看器、开关开关、确认对话框、只读字段行。
 import React from 'react'
 import {
-  Alert, Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogContentText,
-  DialogTitle, Link, Paper, Stack, TextField, Tooltip, Typography, FormControlLabel,
-  Switch, Divider,
+  Alert, Box, Button, FormControlLabel,
+  Dialog, DialogActions, DialogContent, DialogContentText,
+  DialogTitle, Link, Paper, Stack, TextField, Tooltip, Typography,
+  Switch,
 } from '@mui/material'
 import CheckCircleIcon from '@mui/icons-material/CheckCircle'
 import ErrorIcon from '@mui/icons-material/Error'
@@ -12,9 +13,10 @@ import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import WarningAmberIcon from '@mui/icons-material/WarningAmber'
 import { useApp } from './store.jsx'
 import {
-  API_BASE, API_HOST, API_QUERY_FOREIGN, API_SOURCE, API_SOURCE_LABELS,
+  API_BASE, API_HOST, API_QUERY_FOREIGN, API_SOURCE,
   clearQueryApi, confirmForeignApi, setApiBase,
 } from './api.js'
+import QrCodeIcon from '@mui/icons-material/QrCode'
 import { SOURCE_LABELS } from './apibase.js'
 
 // 后端连接设置 —— 严格按 MD3 规范的实现。
@@ -25,39 +27,48 @@ import { SOURCE_LABELS } from './apibase.js'
 //   3. 输入区：Outlined Text Field + Filled Button(40/全圆角) + Text Button，12px 间距居中
 //   4. 帮助区：surface-variant 圆角块包裹 + mt 24px，body-small on-surface-variant
 export function BackendPanel() {
-  const { health, act, mode, refreshHealth } = useApp()
+  const { health, recheckHealth, mode } = useApp()
   const dark = mode === 'dark'
   const [draft, setDraft] = React.useState('')
+  const [probing, setProbing] = React.useState(false)
   const displayBase = API_BASE === '/api' ? '同源 /api' : API_BASE
   const sameOrigin = API_BASE === '/api'
   const ok = health?.ok !== false && health?.astral === 'imported'
   const suspiciousSameOrigin = sameOrigin && health?.ok === false
 
+  // ★ 必须走 store 的 recheckHealth —— 直接调 api.health() 拿不到 setter，
+  //   点了按钮状态胶囊与诊断块都不会变（历史 bug：按钮是空的）。
   async function probeNow() {
-    await act(() => refreshHealth(), { refresh: false })
+    setProbing(true)
+    try { await recheckHealth() } finally { setProbing(false) }
   }
 
   return (
-    // ★ 收紧：区块间距 24px → 16px，上半部分更紧凑
-    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-
-      {/* ---- 1. Header：标题 + 右上角状态（★ 用 StatusChip 与其它卡片同款同尺寸） ---- */}
-      <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ gap: 2 }}>
-        <Typography variant="h6" sx={{ fontWeight: 600, fontSize: 17 }}>
-          后端连接
-        </Typography>
-        {/* ★ 之前用 MUI Chip size=small：内部 padding 小，胶囊比其它卡片的
-              StatusChip 窄一圈。统一用 StatusChip（32px 高、12px 内边距）。 */}
-        <StatusChip
-          ok={ok}
-          label={ok ? '已连接' : (health?.astral === 'error' ? '后端异常' : '未连通')}
-        />
-      </Stack>
-
+    // ★ 自渲染标准 Section：标题行与「机台标识 / 扫码登录」同构（title + right 槽），
+    //   状态胶囊 + 探测按钮进右槽，正文只留数据行与操作行。
+    <Section
+      title="后端连接"
+      right={
+        <Stack useFlexGap direction="row" spacing={1} alignItems="center">
+          <StatusChip
+            ok={ok}
+            label={ok ? '已连接' : (health?.astral === 'error' ? '后端异常' : '未连通')}
+          />
+          <Button
+            variant="text"
+            onClick={probeNow}
+            disabled={probing}
+            sx={{ px: 1.5, py: 0.5, minHeight: 0, borderRadius: '9999px' }}
+          >
+            {probing ? '探测中…' : '重新探测'}
+          </Button>
+        </Stack>
+      }
+    >
       {API_QUERY_FOREIGN && (
         <Alert
           severity="warning"
-          sx={{ borderRadius: '12px' }}
+          sx={{ borderRadius: '12px', mb: 1.5 }}
           action={
             <Button
               size="small"
@@ -72,92 +83,69 @@ export function BackendPanel() {
           当前后端由 URL 参数 ?api= 指定，目标主机 {API_HOST}；扫码登录凭据与全部写操作都会发送到该主机。
         </Alert>
       )}
-
-      {/* ---- 2. 当前后端行：灰 label → 粗体地址 → Text Button（紧邻地址，12px） ---- */}
-      <Stack
-        direction="row"
-        alignItems="center"
-        flexWrap="wrap"
-        sx={{ rowGap: 1, columnGap: 1.5 }}
-      >
-        <Typography variant="body2" color="text.secondary">
-          当前后端
-        </Typography>
-        <Typography
-          variant="body1"
-          sx={{ fontWeight: 700, fontFamily: 'Consolas, monospace', minWidth: 0, wordBreak: 'break-all' }}
+      <Stack spacing={2}>
+        {/* ---- 当前后端行：灰 label → 帮助 tooltip → 粗体地址 ---- */}
+        <Stack
+          direction="row"
+          alignItems="center"
+          flexWrap="wrap"
+          sx={{ rowGap: 1, columnGap: 1.5 }}
         >
-          {displayBase}
-        </Typography>
-        {/* ★ 紧跟地址之后（不贴卡片右缘）：主色文字 + pill 圆角 hover 背景 */}
-        <Button
-          variant="text"
-          onClick={probeNow}
-          sx={{ flexShrink: 0, px: 1.5, py: 0.5, minHeight: 0, borderRadius: '9999px' }}
-        >
-          重新探测
-        </Button>
-      </Stack>
-
-      {/* ---- 3. 输入与操作区：严格垂直居中，按钮间 12px ---- */}
-      <Stack
-        direction="row"
-        alignItems="center"
-        flexWrap="wrap"
-        sx={{ columnGap: 1.5, rowGap: 1.5 }}
-      >
-        <TextField
-          label="后端地址（留空 = 同源）"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="http://127.0.0.1:8765"
-          sx={{ width: 380, maxWidth: '100%' }}
-        />
-        {/* Filled Button：40px、全圆角、水平内边距收紧（24 → 20px） */}
-        <Button
-          variant="contained"
-          onClick={() => setApiBase(draft)}
-          sx={{ height: 40, borderRadius: '9999px', px: 2.5, flexShrink: 0 }}
-        >
-          应用并重载
-        </Button>
-        {/* Text Button：与主按钮间 12px（columnGap 保证）、px 12px */}
-        <Button
-          variant="text"
-          onClick={() => API_SOURCE === 'query' ? clearQueryApi() : setApiBase('')}
-          disabled={sameOrigin}
-          sx={{ height: 40, px: 1.5, flexShrink: 0 }}
-        >
-          清除覆盖
-        </Button>
-      </Stack>
-
-      {/* ---- 4. 帮助区：surface-variant 圆角块；父 gap 16px + mt 8px = 与操作区相距 24px ---- */}
-      <Box
-        sx={{
-          mt: 1,
-          px: 2, py: 1.5,
-          borderRadius: '8px',
-          bgcolor: dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)',
-        }}
-      >
-        <Stack direction="row" spacing={0.75} alignItems="flex-start">
+          <Typography variant="body2" color="text.secondary">
+            当前后端
+          </Typography>
           <Tooltip
             title={'地址来源优先级：' + Object.values(SOURCE_LABELS).join('  >  ')
-              + '。留空时请求走同源 /api（由 Vite 代理或反向代理转发）。'}
+              + '。留空走同源 /api；也可用 ?api=http://host:port 临时指定（不入本地存储）。'}
             arrow
             placement="top"
           >
-            <Box component="span" sx={{ display: 'inline-flex', mt: '2px', cursor: 'help' }}>
+            <Box component="span" sx={{ display: 'inline-flex', cursor: 'help' }}>
               <InfoOutlinedIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
             </Box>
           </Tooltip>
-          <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.7 }}>
-            也可以用 <code>?api=http://host:port</code> 直接打开页面来指定后端
-            （优先级最高，不入本地存储）。
+          <Typography
+            variant="body1"
+            sx={{ fontWeight: 700, fontFamily: 'Consolas, monospace', minWidth: 0, wordBreak: 'break-all' }}
+          >
+            {displayBase}
           </Typography>
         </Stack>
-      </Box>
+
+        {/* ---- 输入与操作区：清除覆盖仅在存在覆盖时出现（没有覆盖就没有可清除的东西） ---- */}
+        <Stack
+          direction="row"
+          alignItems="center"
+          flexWrap="wrap"
+          sx={{ columnGap: 1.5, rowGap: 1.5 }}
+        >
+          <TextField
+            label="后端地址（留空 = 同源）"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="http://127.0.0.1:8765"
+            sx={{ flex: '1 1 260px', minWidth: 0 }}
+          />
+          <Button
+            variant="contained"
+            onClick={() => setApiBase(draft)}
+            sx={{ height: 40, borderRadius: '9999px', px: 2.5, flexShrink: 0 }}
+          >
+            应用并重载
+          </Button>
+          {!sameOrigin && (
+            <Button
+              variant="text"
+              onClick={() => API_SOURCE === 'query' ? clearQueryApi() : setApiBase('')}
+              sx={{ height: 40, px: 1.5, flexShrink: 0 }}
+            >
+              清除覆盖
+            </Button>
+          )}
+        </Stack>
+      </Stack>
+
+      {/* ---- 4. 帮助区：已并入上方 tooltip（说明不占常驻版面） ---- */}
 
       {/* ---- 5. 诊断块（仅出错时）：灰底包裹，与操作区隔开 ---- */}
       {health?.ok === false && (
@@ -196,7 +184,7 @@ export function BackendPanel() {
           </Button>
         </Alert>
       )}
-    </Box>
+    </Section>
   )
 }
 
@@ -440,15 +428,18 @@ export function TextField2({ label, value, onChange, hint, ...rest }) {
 //       · error  态：Error 图标（红）     —— 如「未登录」
 //       · ok     态：Check 图标（主蓝）   —— 如「机台已配置」「日志流已连接」
 //       · neutral：无图标，纯文本         —— 如「后端：同源 /api」
+//       · tone='warning'：Hourglass 图标（琥珀）—— 如「连接中」「执行中」
 //   - hover：surface 状态层（bg-black/5），0.2s 过渡
-export function StatusChip({ ok, icon, label, children, onClick }) {
+export function StatusChip({ ok, icon, tone, label, children, onClick, ellipsis, sx, title }) {
   const { mode } = useApp()
   const dark = mode === 'dark'
-  // 图标：优先用调用方显式传入的 icon；否则按 ok 三态自动给
+  // 图标：显式 icon > ok 三态 > tone（warning 等中间态）> 无
   const lead = icon !== undefined
     ? icon
     : ok === undefined
-      ? null
+      ? (tone === 'warning'
+        ? <HourglassEmptyIcon sx={{ fontSize: 18, color: 'warning.main' }} />
+        : null)
       : ok
         ? <CheckCircleIcon sx={{ fontSize: 18, color: 'primary.main' }} />
         : <ErrorIcon sx={{ fontSize: 18, color: 'error.main' }} />
@@ -458,6 +449,7 @@ export function StatusChip({ ok, icon, label, children, onClick }) {
   return (
     <Box
       onClick={onClick}
+      title={title}
       sx={{
         display: 'inline-flex',
         alignItems: 'center',
@@ -476,13 +468,20 @@ export function StatusChip({ ok, icon, label, children, onClick }) {
           '&:hover': { bgcolor: dark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.05)' },
         }),
         minWidth: 0,
+        ...(ellipsis && { overflow: 'hidden' }),   // ★ 配合 maxWidth 使用
+        ...sx,
       }}
     >
       {lead}
       <Typography
         variant="body2"
         component="span"
-        sx={{ fontWeight: 400, whiteSpace: 'nowrap', lineHeight: 1, color: 'onSurface' }}
+        sx={{
+          fontWeight: 400, whiteSpace: 'nowrap', lineHeight: 1, color: 'onSurface',
+          ...(ellipsis && {
+            overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, flexShrink: 1,
+          }),
+        }}
       >
         {label ?? children}
       </Typography>
@@ -491,9 +490,8 @@ export function StatusChip({ ok, icon, label, children, onClick }) {
 }
 
 export function BusyChip({ busy }) {
-  return busy ? (
-    <Chip size="small" color="warning" variant="outlined" icon={<HourglassEmptyIcon />} label="执行中…" />
-  ) : null
+  // ★ 与全站状态胶囊同规格（StatusChip / 32px / 图标表达状态），不再用 MUI Chip
+  return busy ? <StatusChip tone="warning">执行中…</StatusChip> : null
 }
 
 // 有副作用操作的二次确认。危险操作必须显式勾选 + 输入确认词。
@@ -676,5 +674,40 @@ export function Section({ title, subtitle, children, right, compact, fill }) {
       )}
       {fill ? <Box sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>{children}</Box> : children}
     </Paper>
+  )
+}
+// 未登录横幅：显示在页面顶部 —— 页面内容照常渲染（只读预览），
+// 提交类按钮由各页用 readOnly 禁用。横幅本身带「去登录」。
+// ★ 放在 components.jsx 供全部页面共用（原在 UpsertPage，导致别的页面
+//   不方便 import，出现各写各的 Alert 提示的不一致）。
+export function NeedLogin({ title = '此页面', desc }) {
+  const { setPage, session } = useApp()
+  // ★ 登录后一律不显示 —— 各页面都是无条件渲染这个组件，判断放在组件内部，
+  //   免得每个页面各写一遍 !session.logged_in 又漏一个（2026-11-12 修）。
+  if (session?.logged_in) return null
+  return (
+    <Alert
+      severity="info"
+      icon={<QrCodeIcon />}
+      sx={{ mb: 2.5, borderRadius: '12px', alignItems: 'flex-start', py: 1.5 }}
+      action={
+        <Button color="inherit" size="small" variant="outlined"
+          onClick={() => setPage('login')}
+          sx={{ borderRadius: '9999px', whiteSpace: 'nowrap', flexShrink: 0, mt: 0.25 }}>
+          去登录
+        </Button>
+      }
+    >
+      {/* ★ 主句一行、说明一段：不挤在同一段里；窄屏下按钮浮到右上也不挡字 */}
+      <Typography variant="body2" sx={{ fontWeight: 600 }}>
+        未登录 —— 以下为{title}的只读预览，登录后才能执行操作
+      </Typography>
+      {desc && (
+        <Typography variant="caption" color="text.secondary"
+          sx={{ display: 'block', mt: 0.5, lineHeight: 1.7, maxWidth: 620 }}>
+          {desc}
+        </Typography>
+      )}
+    </Alert>
   )
 }

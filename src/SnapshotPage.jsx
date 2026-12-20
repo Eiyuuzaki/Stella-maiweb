@@ -113,7 +113,7 @@ export default function SnapshotPage() {
         title={title}
         subtitle={visibleViewed?.source === 'saved'
           ? '正在查看本地存档数据'
-          : '登录时抓取的 19 个节点基线数据（上传成绩 / 解锁 / 用票的差分前提）'}
+          : '上传 / 解锁 / 用票的差分基线'}
         right={
           <Stack direction="row" spacing={1}>
             <StatusChip ok={!!viewedData}>{viewedData ? statusLabel : '未抓取'}</StatusChip>
@@ -164,7 +164,7 @@ export default function SnapshotPage() {
 
       <Section
         title="本地存档"
-        subtitle="Astral/data/<userId>.json —— GetNeedUserData 抓完会自动落盘（覆盖式）"
+        subtitle="GetNeedUserData 自动落盘"
       >
         {!saved?.length ? (
           <Alert severity="info">data/ 目录下还没有任何存档。</Alert>
@@ -206,7 +206,7 @@ export default function SnapshotPage() {
 function NodeSummary({ summary, active, onPick }) {
   const entries = Object.entries(summary || {}).sort((a, b) => b[1] - a[1])
   return (
-    <Stack direction="row" spacing={0.75} flexWrap="wrap" sx={{ gap: 0.75 }}>
+    <Stack useFlexGap direction="row" spacing={0.75} flexWrap="wrap" sx={{ gap: 0.75 }}>
       {entries.map(([k, v]) => (
         <Chip
           key={k}

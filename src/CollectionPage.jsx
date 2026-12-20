@@ -30,7 +30,7 @@ function allItems(snapshot) {
 }
 
 export default function CollectionPage() {
-  const { session, act, busy, notify } = useApp()
+  const { session, act, busy, notify, setPage } = useApp()
   const [kind, setKind] = React.useState(3)
   const [itemId, setItemId] = React.useState('')
   const [items, setItems] = React.useState([])
@@ -155,7 +155,19 @@ export default function CollectionPage() {
 
   return (
     <Stack spacing={2}>
-      {!loggedIn && <Alert severity="info">登录后才能读取和修改收藏品。</Alert>}
+      {!loggedIn && (
+        <Alert
+          severity="info"
+          action={(
+            <Button color="inherit" size="small" variant="outlined" onClick={() => setPage('login')}>
+              去登录
+            </Button>
+          )}
+        >
+          <div>未登录 —— 以下为收藏品的只读预览，登录后才能执行操作</div>
+          <div>向 userItemList 写入收藏品（称号 / 头像 / 搭档 / 背景板等）。登录后才能读取已有列表和执行发放 / 伪删除。</div>
+        </Alert>
+      )}
       {loggedIn && !baselineReady && !baselineError && (
         <Alert severity="info">收藏品基线加载中，加载成功前不能预检或发放。</Alert>
       )}
@@ -171,13 +183,15 @@ export default function CollectionPage() {
         <TextField select size="small" label="类别" value={kind} onChange={(event) => setKind(Number(event.target.value))} sx={{ minWidth: 180 }}>
           {KINDS.map(([value, label]) => <MenuItem key={value} value={value}>{`${label} (${value})`}</MenuItem>)}
         </TextField>
-        <Alert severity="info" sx={{ mt: 2 }}>
-          {itemId
-            ? (filtered.some((item) => String(item.itemId) === String(itemId)) ? `编号 ${itemId} 已拥有` : `编号 ${itemId} 未找到`)
-            : '输入编号后再查询，避免一次显示几千条。'}
-        </Alert>
+        {itemId && (
+          <Alert severity="info" sx={{ mt: 2 }}>
+            {filtered.some((item) => String(item.itemId) === String(itemId))
+              ? `编号 ${itemId} 已拥有`
+              : `编号 ${itemId} 未找到`}
+          </Alert>
+        )}
       </Section>
-      <Section title="发放或伪删除" subtitle="已有编号写更新，没有的编号写新增。">
+      <Section title="发放或伪删除">
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
           <NumField label="收藏品编号" value={itemId} onChange={setItemId} sx={{ maxWidth: 220 }} />
           <Button variant="outlined" disabled={!loggedIn || busy || !baselineReady} onClick={() => submit(false, { action: 'grant', user_id: session?.user_id, kind, itemId })}>预检</Button>

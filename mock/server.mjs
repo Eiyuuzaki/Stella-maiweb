@@ -5,7 +5,8 @@
  *
  * 纯 Node 零依赖，覆盖 src/api.js 的全部路由：
  * health、status、login、logout、logout/force、upsert、upsert/verify、
- * batch/progress、unlock、charge/list、charge/buy、charge/use、snapshot、
+ * batch/progress、unlock、unlock/plan、charge/list、charge/game、charge/buy、
+ * charge/use、snapshot、
  * snapshots、snapshot/:id、config、config/write、authv1、reincarnate、
  * score/chart、score/derive、delivery/list、delivery/download、stream。
  *
@@ -221,6 +222,9 @@ function clearSession() {
 // ---- 路由 ------------------------------------------------------------------
 async function handleRequest(req, res) {
   const json = (code, body) => {
+    // ★ 防御：同一请求二次响应直接忽略（PS5.1 等客户端的 100-continue 预发送
+    //   曾让兜底 404 二次 writeHead 崩掉整个 mock 进程）
+    if (res.headersSent || res.writableEnded) return
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
     res.end(body)
   }
@@ -487,8 +491,11 @@ async function handleRequest(req, res) {
     return json(200, ok({
       result: {
         music_id: musicId,
+        base_id: musicId % 10000,
         level: body.level,
         title: 'Mock 谱面 ' + musicId,
+        chart_type: musicId >= 10000 ? 'dx' : 'standard',
+        level_text: String(body.level),
         counts,
         total,
       },
@@ -649,20 +656,45 @@ async function handleRequest(req, res) {
       if (index >= 2) safeMoveOneToPerfect(judgeMatrix, 'hold')
       const dxOf = (m) => keys.reduce((s, k) => s
         + m[k].CriticalPerfect * 3 + m[k].Perfect * 2 + m[k].Great * 1, 0)
+      const judgesTotal = keys.reduce((totals, key) => {
+        totals.cp += judgeMatrix[key].CriticalPerfect
+        totals.perfect += judgeMatrix[key].Perfect
+        totals.great += judgeMatrix[key].Great
+        totals.good += judgeMatrix[key].Good
+        totals.miss += judgeMatrix[key].Miss
+        return totals
+      }, { cp: 0, perfect: 0, great: 0, good: 0, miss: 0 })
+      const dx = dxOf(judgeMatrix)
       return {
+        judges_total: judgesTotal,
         judge_matrix: judgeMatrix,
+        exact: false,
+        verified: false,
         achievement_pct: pct,
         achievement_min_pct: Math.max(0, pct - 0.05),
         achievement_max_pct: Math.min(101, pct + 0.05),
-        dx: dxOf(judgeMatrix),
+        covers_target: true,
+        error_pct: 0,
+        dx,
         dx_min: Math.round(total * 3 * 0.9),
+        dx_max: Math.round(total * 3),
       }
     })
 
     return json(200, ok({
       result: {
-        rows,
+        music_id: Number(body.music_id),
+        level: Number(body.level),
+        chart_path: null,
+        song_name: null,
+        from_counts: !body.chart_path,
+        max_achievement_pct: total > 0 && body.counts.break > 0 ? 101 : 100,
         target_pct: pct,
+        target_dx: body.target_dx ?? null,
+        mode: 'mock',
+        fallback_note: 'mock 后端不跑真实求解器，返回的是自洽近似解',
+        truncated: false,
+        rows,
         total_notes: total,
       },
     }))
@@ -1000,6 +1032,45 @@ async function handleRequest(req, res) {
         size: 1024,
       }))
       return json(200, ok({ result: { out_dir: '(mock)/download', files } }))
+    }
+
+    // ---- 解锁缺口计算（只读）----
+    if (p === '/api/unlock/plan' && method === 'POST') {
+      const denied = needLogin()
+      if (denied) return denied
+      const body = await readBody(req)
+      if (hasOwn(body, 'music_ids') && !Array.isArray(body.music_ids)) {
+        return json(400, fail('bad_request', 'music_ids 必须是数组', 400))
+      }
+      if (hasOwn(body, 'unlock_master') && typeof body.unlock_master !== 'boolean') {
+        return json(400, fail('bad_request', 'unlock_master 必须是布尔值', 400))
+      }
+      if (hasOwn(body, 'unlock_remaster') && typeof body.unlock_remaster !== 'boolean') {
+        return json(400, fail('bad_request', 'unlock_remaster 必须是布尔值', 400))
+      }
+      const ids = [...new Set((body.music_ids || []).map(Number).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b)
+      // mock：视作全部已解锁 → 永远 0 缺口，前端会显示"无需发包"
+      log('=== unlock_plan 开始运行 ===')
+      log('  输入 ' + ids.length + ' 个 musicId（mock：全部视为已解锁）')
+      log('=== unlock_plan 运行结束 ===')
+      return json(200, ok({ result: {
+        input_ids: ids.length,
+        gap_ids: [],
+        will_add: 0,
+        by_kind: {},
+        missing_ids: [],
+        skipped_ids: ids,
+        notes_sample: [],
+        unlock_master: !!body.unlock_master,
+        unlock_remaster: !!body.unlock_remaster,
+      } }))
+    }
+
+    // ---- 计费档位（只读，真实实现不要求登录）----
+    if (p === '/api/charge/game' && method === 'POST') {
+      return json(200, ok({ result: {
+        gameChargeList: [2, 3, 4, 5, 6].map((id) => ({ chargeId: id, name: id + '倍チケット', stock: 1 })),
+      } }))
     }
 
   return json(404, fail('not_found', '未知路径：' + method + ' ' + p, 404))

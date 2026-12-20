@@ -2,7 +2,7 @@
 // 重点是把 ChargeGuard 的安全闸门状态显式展示出来。
 import React from 'react'
 import {
-  Alert, Box, Button, Chip, Stack,
+  Alert, Box, Button, Chip, Stack, Tooltip, Typography,
   Table, TableBody, TableCell, TableHead, TableRow,
 } from '@mui/material'
 import ConfirmationNumberIcon from '@mui/icons-material/ConfirmationNumber'
@@ -10,7 +10,7 @@ import RemoveCircleIcon from '@mui/icons-material/RemoveCircle'
 import RefreshIcon from '@mui/icons-material/Refresh'
 import { useApp } from './store.jsx'
 import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
-import { Section, JsonBox, NumField, DangerConfirm, StatusChip } from './components.jsx'
+import { Section, JsonBox, DangerConfirm, StatusChip } from './components.jsx'
 import { NeedLogin } from './UpsertPage.jsx'
 import { useMountedRef } from './useMountedRef.js'
 
@@ -37,6 +37,7 @@ export default function ChargePage() {
   const requestSeq = React.useRef(0)
   const mountedRef = useMountedRef()
   const currentUserId = React.useRef(session?.logged_in ? session?.user_id : null)
+  const [allowRepeat, setAllowRepeat] = React.useState(false)
 
   // 数据按账号归属渲染：切换账号后 effect 清理前的一帧也不展示旧账号票券
   const chargesOwnerOk = charges?.__owner === (session?.logged_in ? session?.user_id : null)
@@ -100,7 +101,7 @@ export default function ChargePage() {
     const targetChargeId = binding?.chargeId ?? Number(chargeId)
     if (!loginStillMatches(userId)) return
     const out = await act(
-      () => api.chargeBuy({ charge_id: Number(targetChargeId), confirm: send }),
+      () => api.chargeBuy({ charge_id: Number(targetChargeId), confirm: send, allow_repeat: Boolean(binding?.allowRepeat ?? allowRepeat) }),
       { successText: send ? '已购买' : '预检完成：未发包' },
     )
     if (!mountedRef.current) return
@@ -143,7 +144,7 @@ export default function ChargePage() {
       notify('error', '请先登录后再操作。')
       return
     }
-    setBuyBinding({ user_id: session?.user_id, chargeId: Number(chargeId) })
+    setBuyBinding({ user_id: session?.user_id, chargeId: Number(chargeId), allowRepeat: Boolean(allowRepeat) })
     setConfirmBuy(true)
   }
 
@@ -166,7 +167,8 @@ export default function ChargePage() {
     const binding = buyBinding
     setConfirmBuy(false)
     if (!binding || !session?.logged_in || session?.user_id !== binding.user_id ||
-      Number(chargeId) !== Number(binding.chargeId)) {
+      Number(chargeId) !== Number(binding.chargeId) ||
+      Boolean(allowRepeat) !== Boolean(binding.allowRepeat)) {
       notify('error', '账号或所选票券已变化，请重新确认。')
       return
     }
@@ -193,6 +195,9 @@ export default function ChargePage() {
   const freshReady = Boolean(guard?.has_fresh_read && loadState === 'ready')
   const gateSeverity = freshReady && held.length === 0 && !hasPurchased ? 'success' : 'warning'
 
+  // chargeId 不在上列票种中 = 自定义输入（描边变主色提示）
+  const customCharge = chargeId !== '' && !TICKETS.some((t) => t.id === Number(chargeId))
+
   return (
     <Box>
       <NeedLogin
@@ -202,7 +207,7 @@ export default function ChargePage() {
       {/* ---- 当前票券 + 闸门状态 ---- */}
       <Section
         title="当前票券"
-        subtitle="GetUserChargeApi —— 票源只看账号自己的票券表，不看机台本地上架清单"
+        subtitle="GetUserChargeApi"
         right={
           <Stack direction="row" spacing={1}>
             <StatusChip ok={loadState === 'ready' ? held.length === 0 : loadState === 'error' ? false : undefined}>
@@ -212,6 +217,8 @@ export default function ChargePage() {
           </Stack>
         }
       >
+        {/* ★ Box 承担 overflow-x auto：窄屏下表格横向滚动而不是被裁剪 */}
+        <Box sx={{ overflowX: 'auto' }}>
         <Table size="small">
           <TableHead>
             <TableRow>
@@ -240,7 +247,7 @@ export default function ChargePage() {
             )}
             {loadState === 'ready' && (charges?.list || []).length === 0 && (
               <TableRow><TableCell colSpan={6} sx={{ color: 'text.secondary' }}>
-                （空 —— 账号没有任何票券记录）
+                （暂无票券记录）
               </TableCell></TableRow>
             )}
             {chargesOwnerOk && charges !== null && (charges?.list || []).map((c) => (
@@ -259,6 +266,22 @@ export default function ChargePage() {
             ))}
           </TableBody>
         </Table>
+        </Box>
+
+        {held.length > 0 && (
+          <Alert severity="info" sx={{ mt: 1.5 }}>
+            <Typography sx={{ fontWeight: 600, fontSize: 15 }}>
+              当前持有 {held.length} 张功能票：{held.map((c) => {
+                const t = TICKETS.find((x) => x.id === Number(c.chargeId))
+                return `${t ? t.name : 'chargeId ' + c.chargeId}（到 ${c.validDate || '—'}）`
+              }).join('、')}
+            </Typography>
+            <Typography variant="caption" color="text.secondary">
+              真机是「买完立刻被这一局用掉」，所以服务端正常状态 stock 恒为 0。
+              持票期间再买会被 ChargeGuard 拦下（<strong>不发包</strong>）—— 先把它用掉再说。
+            </Typography>
+          </Alert>
+        )}
 
         {guard && (
           <Alert severity={gateSeverity} sx={{ mt: 1.5 }}>
@@ -272,7 +295,7 @@ export default function ChargePage() {
                     ? `本进程已购买过（chargeId ${purchased.join(', ')}），闸门不允许再次购买。`
                     : `已登记「刚查过票券」（${Number.isFinite(age) ? age.toFixed(0) : '—'} 秒前，新鲜度窗口 ${guard.fresh_sec} 秒）—— 允许购买`}
             {purchased.length > 0 && (
-              <> · 本进程已买过：{purchased.join(', ')}（同账号同进程只允许买一次）</>
+              <> · 本进程已买过：{purchased.join(', ')}（同账号同进程只允许买一次；票已在机台用掉时，勾选下方「允许重复购买」可再买）</>
             )}
           </Alert>
         )}
@@ -281,14 +304,11 @@ export default function ChargePage() {
       {/* ---- 买票 ---- */}
       <Section
         title="购买功能票"
-        subtitle="UpsertUserChargelogApi —— 会写入一条购买记录，不可撤销"
+        subtitle="UpsertUserChargelogApi（不可撤销）"
       >
-        <Alert severity="warning" sx={{ mb: 2 }}>
-          账号已持有功能票时<strong>拒绝购买</strong> —— 真机是「买完立刻被这一局用掉」（stock 恒为 0），
-          重复购买是明显的异常行为，有封号风险。
-        </Alert>
-
-        <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap" sx={{ gap: 1 }}>
+        {/* ★ 选中态由胶囊承载；输入框是与胶囊同规格的 32px 空心胶囊 ——
+              列表外的值描边变主色，一眼可辨「自定义」 */}
+        <Stack useFlexGap direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ gap: 1, rowGap: 1.5 }}>
           {TICKETS.map((t) => (
             <Chip
               key={t.id}
@@ -298,15 +318,54 @@ export default function ChargePage() {
               onClick={() => setChargeId(t.id)}
             />
           ))}
-          <NumField label="或直接输入 chargeId" value={chargeId} onChange={setChargeId} sx={{ width: 180 }} />
+          <Tooltip title="手动输入任意 chargeId —— 上列票种之外时用">
+            <Box
+              component="input"
+              value={chargeId === '' ? '' : String(chargeId)}
+              onChange={(e) => {
+                const v = e.target.value.trim()
+                setChargeId(v === '' ? '' : Math.max(0, Math.floor(Number(v) || 0)))
+              }}
+              inputMode="numeric"
+              placeholder="chargeId"
+              aria-label="chargeId"
+              sx={{
+                width: 88, height: 24, px: 1, borderRadius: '9999px',
+                border: '1px solid',
+                borderColor: customCharge ? 'primary.main' : 'outlineVariant',
+                bgcolor: 'transparent', color: 'onSurface',
+                font: 'inherit', fontSize: 12.5, textAlign: 'center',
+                outline: 'none', minWidth: 0, flexShrink: 0,
+                '&:focus': { borderColor: 'primary.main' },
+                '&::placeholder': { color: 'text.disabled' },
+                // 隐藏 number spinner（上下箭头会破坏 24px 胶囊）
+                '&[type=number]::-webkit-inner-spin-button': { display: 'none' },
+                '&[type=number]::-webkit-outer-spin-button': { display: 'none' },
+                MozAppearance: 'textfield',
+              }}
+            />
+          </Tooltip>
         </Stack>
 
+        <Box sx={{ mt: 2 }}>
+          <Tooltip title="同一后端进程里买过同一种票时，本地 ChargeGuard 会拦住第二次（不发包）。票已在机台消耗、账上没有持票时打开它即可再买；真正的重复购买风险仍由服务端持票检查兜底。">
+            <Chip
+              size="small"
+              label={`允许重复购买：${allowRepeat ? '开' : '关'}`}
+              color={allowRepeat ? 'primary' : 'default'}
+              variant={allowRepeat ? 'filled' : 'outlined'}
+              onClick={() => setAllowRepeat((v) => !v)}
+            />
+          </Tooltip>
+        </Box>
         <Stack direction="row" spacing={2} sx={{ mt: 2 }}>
-          <Button variant="outlined" startIcon={<ConfirmationNumberIcon />} disabled={busy || readOnly}
+          <Button variant="outlined" startIcon={<ConfirmationNumberIcon />}
+            disabled={busy || readOnly || held.length > 0}
             onClick={() => buy(false)}>
             预检（不发包）
           </Button>
-          <Button variant="contained" color="error" startIcon={<ConfirmationNumberIcon />} disabled={busy || readOnly || loadState !== 'ready'}
+          <Button variant="contained" color="error" startIcon={<ConfirmationNumberIcon />}
+            disabled={busy || readOnly || held.length > 0 || loadState !== 'ready'}
             onClick={openBuyConfirm}>
             真实购买
           </Button>
@@ -316,7 +375,7 @@ export default function ChargePage() {
       {/* ---- 用票 ---- */}
       <Section
         title="消耗功能票"
-        subtitle="用 UpsertUserAll 表达「用这张票打了一局」—— userChargeList 里目标票 stock - 1"
+        subtitle="UpsertUserAll：目标票 stock - 1"
       >
         <Alert severity="info" sx={{ mb: 2 }}>
           GetUserChargeApi 与 UpsertUserAllApi 里的 userChargeList 格式完全相同，
@@ -337,7 +396,7 @@ export default function ChargePage() {
           <Alert severity="warning">账号当前没有持有任何功能票，没有可消耗的东西。想买票请用上面「购买功能票」。</Alert>
         ) : (
           <>
-            <Stack direction="row" spacing={0.5} sx={{ mb: 2, flexWrap: 'wrap', gap: 0.5 }}>
+            <Stack useFlexGap direction="row" spacing={0.5} sx={{ mb: 2, flexWrap: 'wrap', gap: 0.5 }}>
               <Chip
                 size="small"
                 label="第一张持有的"
@@ -349,7 +408,8 @@ export default function ChargePage() {
                 <Chip
                   key={c.chargeId}
                   size="small"
-                  label={`chargeId ${c.chargeId} · stock ${c.stock}`}
+                  label={`chargeId ${c.chargeId} · stock ${c.stock}` +
+                    (c.validDate ? ` · 至 ${String(c.validDate).slice(0, 10)}` : '')}
                   color={Number(ticketId) === Number(c.chargeId) ? 'primary' : 'default'}
                   variant={Number(ticketId) === Number(c.chargeId) ? 'filled' : 'outlined'}
                   onClick={() => setTicketId(String(c.chargeId))}
@@ -386,6 +446,7 @@ export default function ChargePage() {
             ['chargeId', buyBinding?.chargeId ?? chargeId],
             ['票种', TICKETS.find((t) => t.id === Number(buyBinding?.chargeId ?? chargeId))?.name || '—'],
             ['user_id', buyBinding?.user_id ?? session?.user_id ?? '—'],
+            ['允许重复购买', (buyBinding?.allowRepeat ?? allowRepeat) ? '开（仅放开进程内闸门）' : '关'],
           ],
           detail: '会写入一条购买记录。真机是「买完立刻被这一局用掉」，账号已持票时服务端视为重复购买，有封号风险。',
         }}

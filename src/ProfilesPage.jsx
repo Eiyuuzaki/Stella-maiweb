@@ -572,7 +572,7 @@ export default function ProfilesPage() {
           </Grid>
         </Grid>
 
-        <Stack direction="row" spacing={2} alignItems="center" sx={{ mt: 2, flexWrap: 'wrap', gap: 1 }}>
+        <Stack useFlexGap direction="row" spacing={2} alignItems="center" sx={{ mt: 2, flexWrap: 'wrap', gap: 1 }}>
           <Button
             variant="outlined"
             startIcon={<TravelExploreIcon />}

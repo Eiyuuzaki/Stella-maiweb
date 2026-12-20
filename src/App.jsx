@@ -1,6 +1,7 @@
 import React from 'react'
 import {
-  AppBar, Avatar, Box, Button, Chip, Container, Divider, Drawer, IconButton, List,
+  AppBar, Avatar, Box, Button, Chip, CircularProgress, Container, Divider, Drawer,
+  IconButton, List,
   ListItemButton, ListItemIcon, ListItemText, Snackbar, Alert, Toolbar,
   Tooltip, Typography, LinearProgress, Badge, Stack,
 } from '@mui/material'
@@ -8,6 +9,7 @@ import MenuIcon from '@mui/icons-material/Menu'
 import QrCode2Icon from '@mui/icons-material/QrCode2'
 import CloudUploadIcon from '@mui/icons-material/CloudUpload'
 import LockOpenIcon from '@mui/icons-material/LockOpen'
+import CollectionsIcon from '@mui/icons-material/Collections'
 import ConfirmationNumberIcon from '@mui/icons-material/ConfirmationNumber'
 import StorageIcon from '@mui/icons-material/Storage'
 import BuildIcon from '@mui/icons-material/Build'
@@ -17,41 +19,41 @@ import LightModeIcon from '@mui/icons-material/LightMode'
 import DarkModeIcon from '@mui/icons-material/DarkMode'
 import DashboardIcon from '@mui/icons-material/Dashboard'
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
-import { AppProvider, useApp, useLogs } from './store.jsx'
+import { useApp, useLogs } from './store.jsx'
 import {
   API_HOST, API_QUERY_FOREIGN, clearQueryApi, api,
 } from './api.js'
-import { StatusChip } from './components.jsx'
-import DashboardPage from './DashboardPage.jsx'
-import LoginPage from './LoginPage.jsx'
-import ProfilesPage from './ProfilesPage.jsx'
-import UpsertPage from './UpsertPage.jsx'
-import UnlockPage from './UnlockPage.jsx'
-import CollectionPage from './CollectionPage.jsx'
-import ChargePage from './ChargePage.jsx'
-import SnapshotPage from './SnapshotPage.jsx'
-import ToolsPage from './ToolsPage.jsx'
-import AboutPage from './AboutPage.jsx'
-import VersionPresetPage from './VersionPresetPage.jsx'
+import { StatusChip, BusyChip } from './components.jsx'
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import LibraryMusicIcon from '@mui/icons-material/LibraryMusic'
+
+// ★ 页面级懒加载：首屏只载外壳 + dashboard，其余页面点导航时按需拉取。
+//   （单 chunk 1.6 MB 的主要来源就是 11 个页面全量同步 import。）
+const PAGES = [
+  { key: 'dashboard', label: '主页', icon: <DashboardIcon />, comp: React.lazy(() => import('./DashboardPage.jsx')) },
+  { key: 'login', label: '登录 / 日志', icon: <QrCode2Icon />, comp: React.lazy(() => import('./LoginPage.jsx')) },
+  { key: 'profiles', label: '机台预设', icon: <MemoryIcon />, comp: React.lazy(() => import('./ProfilesPage.jsx')) },
+  { key: 'upsert', label: '上传成绩', icon: <CloudUploadIcon />, comp: React.lazy(() => import('./UpsertPage.jsx')) },
+  { key: 'versions', label: '版本预设', icon: <LibraryMusicIcon />, comp: React.lazy(() => import('./VersionPresetPage.jsx')) },
+  { key: 'unlock', label: '解锁歌曲', icon: <LockOpenIcon />, comp: React.lazy(() => import('./UnlockPage.jsx')) },
+  { key: 'collections', label: '收藏品', icon: <CollectionsIcon />, comp: React.lazy(() => import('./CollectionPage.jsx')) },
+  { key: 'charge', label: '功能票', icon: <ConfirmationNumberIcon />, comp: React.lazy(() => import('./ChargePage.jsx')) },
+  { key: 'snapshot', label: '数据快照', icon: <StorageIcon />, comp: React.lazy(() => import('./SnapshotPage.jsx')) },
+  { key: 'tools', label: '转生 / 更新包', icon: <BuildIcon />, comp: React.lazy(() => import('./ToolsPage.jsx')) },
+  { key: 'about', label: '关于', icon: <InfoOutlinedIcon />, comp: React.lazy(() => import('./AboutPage.jsx')) },
+]
 
 //: MD3 侧边导航栏宽度（expanded 280dp / collapsed 88dp 的中间值）
 const NAV_W = 264
 
-const PAGES = [
-  { key: 'dashboard', label: '主页', icon: <DashboardIcon />, comp: DashboardPage },
-  { key: 'login', label: '登录 / 日志', icon: <QrCode2Icon />, comp: LoginPage },
-  { key: 'profiles', label: '机台预设', icon: <MemoryIcon />, comp: ProfilesPage },
-  { key: 'upsert', label: '上传成绩', icon: <CloudUploadIcon />, comp: UpsertPage },
-  { key: 'versions', label: '版本预设', icon: <LibraryMusicIcon />, comp: VersionPresetPage },
-  { key: 'unlock', label: '解锁歌曲', icon: <LockOpenIcon />, comp: UnlockPage },
-  { key: 'collections', label: '收藏品', icon: <LockOpenIcon />, comp: CollectionPage },
-  { key: 'charge', label: '功能票', icon: <ConfirmationNumberIcon />, comp: ChargePage },
-  { key: 'snapshot', label: '数据快照', icon: <StorageIcon />, comp: SnapshotPage },
-  { key: 'tools', label: '转生 / 更新包', icon: <BuildIcon />, comp: ToolsPage },
-  { key: 'about', label: '关于', icon: <InfoOutlinedIcon />, comp: AboutPage },
-]
+// 懒加载页面拉取中的占位（线性进度条已挂在 AppBar 下方语境之外，这里用居中圈）
+function PageFallback() {
+  return (
+    <Box sx={{ py: 10, display: 'grid', placeItems: 'center' }}>
+      <CircularProgress size={28} />
+    </Box>
+  )
+}
 
 function Shell() {
   const { session, toast, busy, mode, toggleMode, page, setPage, clearToast } = useApp()
@@ -126,7 +128,7 @@ function Shell() {
         </Box>
       </Toolbar>
       <Divider />
-      <List sx={{ flex: 1, py: 1 }}>{navItems}</List>
+      <List sx={{ flex: 1, py: 1, display: 'flex', flexDirection: 'column', gap: '4px', '& > .MuiListItemButton-root': { flexGrow: 0 } }}>{navItems}</List>
       <Divider />
       {/* 底部：机台 + 主题（MD3：左对齐、16px 垂直节奏） */}
       <Box sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 2 /* 16px */ }}>
@@ -140,32 +142,23 @@ function Shell() {
           </Typography>
         </Box>
 
-        {/* 主题切换：MD3 Icon Button（圆形 hover）+ Body Medium 状态文字
-            ★ 图标语义 = 将要切换到的目标模式（浅色态显示月亮=点去深色） */}
-        <Box>
-          <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5 }}>
-            主题
-          </Typography>
-          <Stack direction="row" spacing={1.5} alignItems="center">
-            <Tooltip title={mode === 'dark' ? '切换到浅色' : '切换到深色'}>
-              <IconButton
-                onClick={toggleMode}
-                sx={{
-                  width: 40, height: 40, borderRadius: '9999px',
-                  bgcolor: 'surfaceContainerHighest',
-                  '&:hover': { bgcolor: 'outlineVariant' },
-                }}
-              >
-                {mode === 'dark'
-                  ? <LightModeIcon sx={{ fontSize: 20, color: 'onSurface' }} />
-                  : <DarkModeIcon sx={{ fontSize: 20, color: 'onSurface' }} />}
-              </IconButton>
-            </Tooltip>
-            <Typography variant="body2" color="text.secondary">
-              当前主题：{mode === 'dark' ? '深色' : '浅色'}
-            </Typography>
-          </Stack>
-        </Box>
+        {/* 主题切换：MD3 Icon Button —— 图标即语义（浅色态显示月亮=点去深色），无需文字说明 */}
+        <Stack direction="row" alignItems="center">
+          <Tooltip title={mode === 'dark' ? '切换到浅色' : '切换到深色'}>
+            <IconButton
+              onClick={toggleMode}
+              sx={{
+                width: 40, height: 40, borderRadius: '9999px',
+                bgcolor: 'surfaceContainerHighest',
+                '&:hover': { bgcolor: 'outlineVariant' },
+              }}
+            >
+              {mode === 'dark'
+                ? <LightModeIcon sx={{ fontSize: 20, color: 'onSurface' }} />
+                : <DarkModeIcon sx={{ fontSize: 20, color: 'onSurface' }} />}
+            </IconButton>
+          </Tooltip>
+        </Stack>
       </Box>
     </Box>
   )
@@ -234,10 +227,17 @@ function Shell() {
               {current.label}
             </Typography>
             {batchProgress?.total > 0 && (
-              <Chip size="small" color={batchProgress.running ? 'warning' : 'success'} variant="outlined"
-                label={`${batchProgress.message || '批量任务'} · ${batchProgress.done}/${batchProgress.total}`} />
+              <StatusChip
+                ok={batchProgress.running ? undefined : true}
+                tone={batchProgress.running ? 'warning' : undefined}
+                ellipsis
+                sx={{ maxWidth: { xs: 170, sm: 260 } }}
+                title={`${batchProgress.message || '批量任务'} · ${batchProgress.done}/${batchProgress.total}`}
+              >
+                {`${batchProgress.message || '批量任务'} · ${batchProgress.done}/${batchProgress.total}`}
+              </StatusChip>
             )}
-            {busy && <Chip size="small" color="warning" variant="outlined" label="执行中…" />}
+            <BusyChip busy={busy} />
             <Tooltip title={streamOk ? '实时日志（已连接）' : streamState === 'connecting' ? '实时日志（连接中）' : '实时日志（未连接）'}>
               <IconButton size="small" onClick={() => setPage('login')}>
                 <Badge variant="dot" color={streamOk ? 'success' : streamState === 'connecting' ? 'warning' : 'error'} overlap="circular">
@@ -250,7 +250,8 @@ function Shell() {
                 {mode === 'dark' ? <LightModeIcon fontSize="small" /> : <DarkModeIcon fontSize="small" />}
               </IconButton>
             </Tooltip>
-            <StatusChip ok={loggedIn} onClick={loggedIn ? () => setShowUserId((value) => !value) : undefined}>
+            <StatusChip ok={loggedIn} onClick={loggedIn ? () => setShowUserId((value) => !value) : undefined}
+              ellipsis sx={{ maxWidth: 150 }} title={loggedIn ? `ID ${session.user_id} · ${session.preview?.userName || '未命名'}` : '未登录'}>
               {loggedIn
                 ? (showUserId ? `ID ${session.user_id}` : (session.preview?.userName || '未命名'))
                 : '未登录'}
@@ -279,7 +280,9 @@ function Shell() {
         )}
 
         <Container maxWidth="xl" sx={{ py: 3, px: { xs: 2, sm: 3 }, flex: 1, overflowX: 'hidden' }}>
-          <Comp />
+          <React.Suspense fallback={<PageFallback />}>
+            <Comp />
+          </React.Suspense>
         </Container>
       </Box>
 

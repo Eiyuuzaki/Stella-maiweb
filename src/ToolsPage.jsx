@@ -9,12 +9,24 @@ import DownloadIcon from '@mui/icons-material/Download'
 import SearchIcon from '@mui/icons-material/Search'
 import { useApp } from './store.jsx'
 import { api, fmtSize, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
-import { Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip } from './components.jsx'
+import { Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip, NeedLogin } from './components.jsx'
+
+// 检测 ASCII 控制字符（\x00-\x1f）；不用正则以免触发 no-control-regex。
+function hasControlChar(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) < 0x20) return true
+  }
+  return false
+}
 
 export default function ToolsPage() {
   const { session, busy, act, notify } = useApp()
   return (
     <Box>
+      <NeedLogin
+        title="转生"
+        desc="账号转生会把源账号数据克隆到目标账号 —— 需要分别建立两个登录会话。更新包下载是只读操作，不受登录状态影响。"
+      />
       <ReincarnateSection session={session} busy={busy} act={act} notify={notify} />
       <DeliverySection busy={busy} act={act} notify={notify} />
     </Box>
@@ -54,7 +66,7 @@ function ReincarnateSection({ session, busy, act, notify }) {
     if (!cleanSrcJson && !cleanSrcQr) {
       return { ok: false, error: 'src_json 和 src_qr 至少要给一个' }
     }
-    if (cleanSrcJson && /[\u0000-\u001f]/.test(cleanSrcJson)) {
+    if (cleanSrcJson && hasControlChar(cleanSrcJson)) {
       return { ok: false, error: '源 JSON 路径含非法字符' }
     }
     if (cleanSrcJson && !/\.json$/i.test(cleanSrcJson)) {
@@ -172,7 +184,7 @@ function ReincarnateSection({ session, busy, act, notify }) {
   return (
     <Section
       title="账号转生"
-      subtitle="把源账号 A 的数据克隆到目标账号 B —— 分批上传，每包最多 4 首，自动避开被禁止的 2 首包"
+      subtitle="源账号 → 目标账号，分批克隆（自动避开 2 首包）"
       right={<StatusChip ok={false}>未实跑验证</StatusChip>}
     >
       <Alert severity="error" sx={{ mb: 2 }}>
@@ -205,7 +217,7 @@ function ReincarnateSection({ session, busy, act, notify }) {
             </Alert>
           )}
           {Array.isArray(saved) && saved.length > 0 && (
-            <Stack direction="row" spacing={0.5} sx={{ mt: 0.5, flexWrap: 'wrap', gap: 0.5 }}>
+            <Stack useFlexGap direction="row" spacing={0.5} sx={{ mt: 0.5, flexWrap: 'wrap', gap: 0.5 }}>
               {saved.map((s) => (
                 <Chip key={s.user_id} size="small" variant="outlined"
                   label={`${s.user_id}.json`}
@@ -412,7 +424,7 @@ function DeliverySection({ busy, act, notify }) {
       return
     }
     const cleanOutDir = outDir.trim()
-    if (/[\u0000-\u001f]/.test(cleanOutDir)) {
+    if (hasControlChar(cleanOutDir)) {
       notify('error', '输出目录含非法字符')
       return
     }
@@ -473,7 +485,7 @@ function DeliverySection({ busy, act, notify }) {
   return (
     <Section
       title="更新包下载"
-      subtitle="netdelivery.py —— 查 / 下 .app / .opt 更新包（只读，不写任何账号数据）"
+      subtitle="查 / 下 .app / .opt 更新包（只读）"
     >
       {listStale && (
         <Alert severity="info" sx={{ mb: 1 }}>参数已变更，旧清单已失效，请重新查清单</Alert>
@@ -481,7 +493,7 @@ function DeliverySection({ busy, act, notify }) {
       {listError && (
         <Alert severity="warning" sx={{ mb: 1 }}>清单获取失败，请重试</Alert>
       )}
-      <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap" sx={{ gap: 1 }}>
+      <Stack useFlexGap direction="row" spacing={1.5} alignItems="center" flexWrap="wrap" sx={{ gap: 1 }}>
         <TextField2 label="Keychip（留空用 config）" value={keychip}
           onChange={(value) => { setKeychip(value); invalidateList() }}
           disabled={busy} hint="CLIENT_ID 或完整 Keychip 都认" sx={{ width: 260 }} />
@@ -558,7 +570,7 @@ function DeliverySection({ busy, act, notify }) {
             </TableBody>
           </Table>
 
-          <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mt: 1.5, flexWrap: 'wrap', gap: 1 }}>
+          <Stack useFlexGap direction="row" spacing={1.5} alignItems="center" sx={{ mt: 1.5, flexWrap: 'wrap', gap: 1 }}>
             <TextField2 label="输出目录（留空 = Astral/download）" value={outDir} onChange={setOutDir}
               disabled={busy} sx={{ width: 320 }} />
             <Button variant="contained" startIcon={<DownloadIcon />} onClick={download} disabled={busy}>

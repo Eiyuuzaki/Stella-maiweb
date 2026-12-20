@@ -235,7 +235,8 @@ export function exportProfiles(profiles) {
   document.body.appendChild(a)
   a.click()
   a.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  // ★ revoke 不能紧跟 click：部分浏览器在下载还没真正开始时就会失效
+  setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
 export async function importProfiles(file) {

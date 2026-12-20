@@ -13,6 +13,11 @@ export default defineConfig(({ mode }) => {
     server: {
       // VITE_PORT 提供默认端口；命令行 --port 的优先级更高，由 Vite 处理。
       port,
+      // 编辑工具的原子写会在目标同目录建 `xxx.tmpdir`，里面的文件被占用时
+      // chokidar 会抛 EBUSY 并把整个 dev server 带崩 —— 直接忽略掉。
+      watch: {
+        ignored: ['**/*.tmpdir/**', '**/.*.tmpdir/**'],
+      },
       proxy: {
         '/api': {
           target: 'http://127.0.0.1:8765',
@@ -32,6 +37,17 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: 'dist',
       sourcemap: false,
+      rollupOptions: {
+        output: {
+          // ★ vendor 拆分：MUI/Emotion 单独成块，其余 npm 依赖一块；
+          //   业务代码随路由懒加载自行分块。三方库更新频率低，利于浏览器缓存。
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined
+            if (id.includes('@mui') || id.includes('@emotion')) return 'mui'
+            return 'vendor'
+          },
+        },
+      },
     },
   }
 })

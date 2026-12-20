@@ -3,7 +3,6 @@ import React from 'react'
 import { Box, Button, Paper, Stack, Typography, useTheme } from '@mui/material'
 import './about-font.css'
 
-const VERSION = '0.1.0'
 const WENKAI = '"LXGW WenKai About", "Segoe UI", sans-serif'
 const TITLE = '"Stella Title", "Segoe UI", sans-serif'
 const DUST = [
@@ -153,7 +152,7 @@ export default function AboutPage() {
   )
 }
 
-function SkyPath({ color, small, line, d, ax, ay, bx, by }) {
+function SkyPath({ color, small, line, d, bx, by }) {
   const pathId = React.useId().replace(/:/g, '')
   return (
     <g>

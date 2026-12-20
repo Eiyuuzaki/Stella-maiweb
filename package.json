@@ -11,20 +11,24 @@
     "build": "vite build",
     "preview": "vite preview",
     "mock": "node mock/server.mjs",
-    "test": "node --test tools/ap-score.test.mjs tools/blockers.test.mjs tools/mock-derive.test.mjs tools/pages.test.mjs"
+    "test": "node --test tools/ap-score.test.mjs tools/blockers.test.mjs tools/mock-derive.test.mjs tools/pages.test.mjs tools/unlock-plan.test.mjs",
+    "lint": "eslint src"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.0",
     "@mui/icons-material": "^6.4.8",
     "@mui/material": "^6.4.8",
-    "@mui/x-data-grid": "^7.26.0",
     "jsqr": "^1.4.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "eslint": "^10.15.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.14.0",
     "jsdom": "^29.1.1",
     "vite": "^6.4.6"
   },

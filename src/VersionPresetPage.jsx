@@ -1,6 +1,6 @@
 // 版本预设。每个版本一张带 logo 的卡片；支持把多组配置排成长队列依次上传。
 import React from 'react'
-import { Alert, Box, Button, LinearProgress, Stack, Typography } from '@mui/material'
+import { Alert, Box, Button, LinearProgress, Stack, Tooltip, Typography } from '@mui/material'
 import { NumField, Section } from './components.jsx'
 import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { useApp } from './store.jsx'
@@ -95,6 +95,26 @@ function randomAchievement(min, max) {
   const low = Math.round(Math.min(a, b) * 10000)
   const high = Math.round(Math.max(a, b) * 10000)
   return (low + Math.floor(Math.random() * (high - low + 1))) / 10000
+}
+
+// ★ 分批：服务端会拒绝「恰好 2 首」的包（实测；ToolsPage 的 per_packet 只允许 1/3/4），
+//   而行一局最多 4 首。所以末尾剩 2 首时并进前一包再二等分（4+2 → 3+3）。
+function splitBatches(items, size = 4) {
+  const n = items.length
+  if (!n) return []
+  if (n === 1) return [items.slice()]
+  if (n === 2) return [[items[0]], [items[1]]]        // 2 首包必被拒 → 拆成 1 + 1
+  const out = []
+  for (let i = 0; i < n; i += size) out.push(items.slice(i, i + size))
+  if (out.length >= 2 && out[out.length - 1].length === 2) {
+    // ★ 顺序敏感：先弹尾巴、再弹前一包，合并时前一包在前（写反会把尾巴接前面）
+    const tail = out.pop()                            // 最后一包 2 首
+    const prev = out.pop()                            // 前一包 4 首
+    const merged = prev.concat(tail)                  // 4 + 2 = 6，顺序不变
+    const half = Math.ceil(merged.length / 2)         // 3
+    out.push(merged.slice(0, half), merged.slice(half))
+  }
+  return out
 }
 
 // 异常成绩判定：达成率和评级/徽章互相矛盾 = 大概率是批量发送时漏传字段造成的
@@ -286,7 +306,7 @@ function loadQueue() {
 }
 
 export default function VersionPresetPage() {
-  const { session, refreshStatus, notify } = useApp()
+  const { session, refreshStatus, notify, setPage } = useApp()
   const [versionId, setVersionId] = React.useState(VERSIONS.at(-1)?.id || 0)
   const [level, setLevel] = React.useState(3)
   const [type, setType] = React.useState('dx')
@@ -497,12 +517,13 @@ export default function VersionPresetPage() {
     setDoneCount(0)
     setRunTotal(uploads.length)
     try {
-      for (let index = 0; index < uploads.length; index += 4) {
+      // ★ 用 splitBatches 重排，保证每一包都是 1/3/4 首（不会出现被拒的 2 首包）
+      let doneOffset = 0
+      for (const batch of splitBatches(uploads)) {
         if (cancelledRef.current) return
-        const batch = uploads.slice(index, index + 4)
-        const message = `正在上传 ${index + 1}–${index + batch.length} / ${uploads.length}`
+        const message = `正在上传 ${doneOffset + 1}–${doneOffset + batch.length} / ${uploads.length}`
         setProgress(message)
-        await safeBatchProgress({ running: true, done: index, total: uploads.length, message })
+        await safeBatchProgress({ running: true, done: doneOffset, total: uploads.length, message })
         if (cancelledRef.current) return
         await api.upsert({
           plays: batch.map((row, offset) => buildPlay(row, offset)),
@@ -532,7 +553,8 @@ export default function VersionPresetPage() {
         if (cancelledRef.current) return
         await refreshStatus().catch(() => {})
         if (cancelledRef.current) return
-        setDoneCount(index + batch.length)
+        doneOffset += batch.length
+        setDoneCount(doneOffset)
       }
       if (cancelledRef.current) return
       // 最后一局的延迟回查：在续关后的新会话里查（Get 需要活动会话）
@@ -565,7 +587,7 @@ export default function VersionPresetPage() {
     }
   }
 
-  // 队列：跑一个任务（一批 4 首的分批循环），返回供下一任务回查的 previous
+  // 队列：跑一个任务（分批循环，末尾不会出现 2 首包），返回供下一任务回查的 previous
   async function runTask(task, qi, previous, uploadedKeys, roundState) {
     const zero = !!(task.zeroOut || task.onlyAnomaly)
     const overwriteTask = !!(task.overwrite || zero)
@@ -626,12 +648,13 @@ export default function VersionPresetPage() {
       setProgress(`队列 ${qi + 1} · ${task.versionTitle}：全部跳过，无需上传`)
       return previous
     }
-    for (let index = 0; index < rows.length; index += 4) {
+    // ★ 用 splitBatches 重排，保证每一包都是 1/3/4 首（不会出现被拒的 2 首包）
+    let doneOffset = 0
+    for (const batch of splitBatches(rows)) {
       if (cancelledRef.current) return previous
-      const batch = rows.slice(index, index + 4)
-      const message = `队列 ${qi + 1} · ${task.versionTitle} · 上传 ${index + 1}–${index + batch.length} / ${rows.length}`
+      const message = `队列 ${qi + 1} · ${task.versionTitle} · 上传 ${doneOffset + 1}–${doneOffset + batch.length} / ${rows.length}`
       setProgress(message)
-      await safeBatchProgress({ running: true, done: index, total: rows.length, message })
+      await safeBatchProgress({ running: true, done: doneOffset, total: rows.length, message })
       if (cancelledRef.current) return previous
       await api.upsert({
         plays: batch.map((row, offset) => buildPlay(row, offset)),
@@ -661,7 +684,8 @@ export default function VersionPresetPage() {
       if (cancelledRef.current) return previous
       await refreshStatus().catch(() => {})
       if (cancelledRef.current) return previous
-      setDoneCount(index + batch.length)
+      doneOffset += batch.length
+      setDoneCount(doneOffset)
     }
     if (cancelledRef.current) return previous
     // 最后一批的延迟回查在续关后的新会话里进行（Get 需要活动会话）
@@ -686,6 +710,7 @@ export default function VersionPresetPage() {
       stars,
       combo,
       sync,
+      // ★ 危险模式随任务落盘：运行时不再读当前 UI 开关
       zeroOut,
       overwrite,
       onlyAnomaly,
@@ -698,7 +723,7 @@ export default function VersionPresetPage() {
         comboStatus: r.comboStatus,
         syncStatus: r.syncStatus,
       })),
-      estBatches: Math.ceil(uploadCount / 4),
+      estBatches: splitBatches(uploads).length,
       status: 'pending',
     }])
   }
@@ -771,6 +796,23 @@ export default function VersionPresetPage() {
   }
   return (
     <Stack spacing={2}>
+      {!session?.logged_in && (
+        <Alert
+          severity="info"
+          action={(
+            <Button color="inherit" size="small" variant="outlined" onClick={() => setPage('login')}>
+              去登录
+            </Button>
+          )}
+        >
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+            未登录 —— 以下为版本预设的只读预览，登录后才能执行操作
+          </Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5, lineHeight: 1.7, maxWidth: 620 }}>
+            按版本、谱面类型和难度整批上传（或归零）。未登录也能配置和预览；登录后才会对照账号已有成绩、自动跳过已更好的谱面。
+          </Typography>
+        </Alert>
+      )}
       <Section
         title="版本预设"
         subtitle="配置一组后加入队列，可排队多个版本依次上传。曲目已经固定在前端里。"
@@ -845,52 +887,51 @@ export default function VersionPresetPage() {
               {`达成率决定判定与 DX 星级：当前实际为 ${derivedStarText}（与所选一致）。`}
             </Typography>
           )}
+          {/* ★ 说明进 tooltip：胶囊 + 状态色已表达开关本身，静态解释不再占一行 */}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice label="覆盖模式" selected={overwrite} onClick={() => setOverwrite(!overwrite)} />
-            <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
-              忽略已有成绩，全部重传（修复评级/徽章等元数据时用）
-            </Typography>
-          </Stack>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice label="归零（伪清除）" selected={zeroOut} onClick={toggleZeroOut} />
-            <Typography sx={{ fontSize: 13, color: zeroOut ? 'error.main' : 'text.secondary' }}>
-              {onlyAnomaly
-                ? '「只清异常」已开启：仅归零异常成绩，不动正常成绩（见下方说明）'
-                : zeroOut
-                  ? '⚠️ 全部谱面将以 0 分覆盖：记录仍在、游戏里显示 0.0000% D，不可撤销'
-                  : '把本难度的所有成绩清零（伪删除，记录不会消失）'}
-            </Typography>
-          </Stack>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice
-              label={`只清异常成绩${anomalyCount ? `（${anomalyCount}）` : ''}`}
-              selected={onlyAnomaly}
-              onClick={toggleOnlyAnomaly}
-            />
-            <Typography sx={{ fontSize: 13, color: anomalyCount ? 'warning.main' : 'text.secondary' }}>
-              {anomalyCount === 0
-                ? (session?.logged_in
-                  ? (snapshotReady
-                    ? '本难度没有检测到异常成绩'
-                    : snapshotStatus === 'error'
-                      ? '快照读取失败，无法扫描异常（见上方提示）'
-                      : '快照未就绪，异常扫描待快照')
-                  : '登录后扫描本难度的异常成绩')
-                : `检测到 ${anomalyCount} 首异常：只归零这些，你自己打过的正常成绩不动`}
-            </Typography>
-          </Stack>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice label="完成系统推送" selected={pushOn} onClick={() => setPush(!pushOn)} />
-            <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
-              任务完成/中断时弹 Windows 系统通知（切到别的窗口才弹，不打扰）
-            </Typography>
+            <Tooltip title="忽略已有成绩全部重传 —— 修复评级/徽章等元数据时用">
+              <Choice label="覆盖模式" selected={overwrite} onClick={() => setOverwrite(!overwrite)} />
+            </Tooltip>
+            <Tooltip title="整难度以 0 分覆盖：记录仍在、游戏里显示 0.0000% D，不可撤销">
+              <Choice label="归零（伪清除）" selected={zeroOut} onClick={toggleZeroOut} />
+            </Tooltip>
+            {zeroOut && (
+              <Typography sx={{ fontSize: 13, color: 'error.main' }}>
+                {onlyAnomaly
+                  ? '「只清异常」已开启：仅归零异常成绩，不动正常成绩'
+                  : '⚠️ 不可撤销：全部谱面将以 0 分覆盖（游戏里显示 0.0000% D）'}
+              </Typography>
+            )}
+            <Tooltip title="只归零「评级与达成率矛盾」的谱面，自己打过的正常成绩不动">
+              <Choice
+                label={`只清异常成绩${anomalyCount ? `（${anomalyCount}）` : ''}`}
+                selected={onlyAnomaly}
+                onClick={toggleOnlyAnomaly}
+              />
+            </Tooltip>
+            {(onlyAnomaly || anomalyCount > 0) && (
+              <Typography sx={{ fontSize: 13, color: anomalyCount ? 'warning.main' : 'text.secondary' }}>
+                {anomalyCount > 0
+                  ? `检测到 ${anomalyCount} 首异常：只归零这些，你自己打过的正常成绩不动`
+                  : (session?.logged_in
+                    ? (snapshotReady
+                      ? '本难度没有检测到异常成绩'
+                      : snapshotStatus === 'error'
+                        ? '快照读取失败，无法扫描异常（见上方提示）'
+                        : '快照未就绪，异常扫描待快照')
+                    : '登录后扫描本难度的异常成绩')}
+              </Typography>
+            )}
+            <Tooltip title="任务完成/中断时弹系统通知（切到别的窗口才弹）">
+              <Choice label="完成系统推送" selected={pushOn} onClick={() => setPush(!pushOn)} />
+            </Tooltip>
           </Stack>
           {anomalyCount > 0 && (
             <Alert severity="warning" sx={{ py: 0.5 }}>
               <Typography sx={{ fontSize: 13 }}>
                 {preview.filter((r) => r.anomaly).slice(0, 5).map((r) => (
                   <span key={`${r.musicId}:${r.level}`}>
-                    {`#${r.musicId} ${r.title}：${r.anomaly}　`}
+                    {`#${r.musicId} ${r.title}：${r.anomaly} `}
                   </span>
                 ))}
                 {anomalyCount > 5 && `…另有 ${anomalyCount - 5} 首`}
@@ -912,7 +953,7 @@ export default function VersionPresetPage() {
           )}
           <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>
             {snapshotReady
-              ? `${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 将上传 ${uploadCount} 张 · 跳过 ${preview.length - uploadCount} 张 · 分 ${Math.ceil(uploadCount / 4)} 局`
+              ? `${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 将上传 ${uploadCount} 张 · 跳过 ${preview.length - uploadCount} 张 · 分 ${splitBatches(uploads).length} 局`
               : `${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 快照未就绪，暂不能判断跳过/上传`}
           </Typography>
           <Stack direction="row" spacing={1.5} useFlexGap flexWrap="wrap">

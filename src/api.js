@@ -30,7 +30,7 @@ export const API_SOURCE_LABELS = SOURCE_LABELS[RESOLVED.source] || RESOLVED.sour
 // 记录被 usable() 拒绝的畸形/非 http(s) 首选地址：绝不用于 fetch（base 已回退），
 // 但 API_FOREIGN 仍按外域处理（fail-closed），不把空 host 静默当同源。
 function rejectedApiSource() {
-  let raw = ''
+  let raw
   try {
     raw = new URLSearchParams(PAGE_SEARCH).get(QUERY_KEY) || ''
   } catch {
@@ -251,7 +251,7 @@ async function req(path, options = {}) {
     let text
     try {
       text = await res.text()
-    } catch (e) {
+    } catch {
       if (timedOut) {
         const message = options.write
           ? `请求超时：${path}——结果未知，服务端可能已处理，请先核对状态再重试，切勿直接重复提交`
@@ -362,6 +362,7 @@ export const api = {
   batchProgress: () => req('/batch/progress'),
   updateBatchProgress: (progress) => req('/batch/progress', { method: 'POST', body: progress, timeoutMs: 0, write: true }),
   unlock: (payload) => req('/unlock', { method: 'POST', body: payload, timeoutMs: 0, write: true }),
+  unlockPlan: (payload) => req('/unlock/plan', { method: 'POST', body: payload }),
 
   chargeList: () => req('/charge/list', { method: 'POST', body: {} }),
   chargeBuy: (payload) => req('/charge/buy', { method: 'POST', body: payload, timeoutMs: 0, write: true }),

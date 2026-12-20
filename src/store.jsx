@@ -1,6 +1,6 @@
 // 全局状态：会话、日志流、主题、Snackbar。
 // 用 Context 而不是 redux —— 状态面很窄，没必要引依赖。
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api, subscribeLog, fmtTime } from './api.js'
 import { logColors } from './theme.js'
 
@@ -100,6 +100,12 @@ export function AppProvider({ children }) {
     refreshStatus()
   }, [refreshHealth, refreshStatus])
 
+  // ★ 重新探测：「重新探测」按钮必须能真的刷新 health 状态 ——
+  //   之前组件里只调了 api.health() 而没有 setter，点了界面上什么都不会变。
+  const recheckHealth = useCallback(async () => {
+    await refreshHealth()
+  }, [refreshHealth])
+
   // ---- 日志流 ----
   useEffect(() => {
     const close = subscribeLog(
@@ -167,12 +173,12 @@ export function AppProvider({ children }) {
     () => ({
       mode, toggleMode,
       session, health, toast, busy, page, setPage,
-      refreshStatus, refreshHealth, notify, clearToast, act,
+      refreshStatus, refreshHealth, recheckHealth, notify, clearToast, act,
       tryLock, unlock,
       logColors: logColors(mode),
     }),
     [mode, toggleMode, session, health, toast, busy, page, setPage,
-      refreshStatus, refreshHealth, notify, clearToast, act, tryLock, unlock],
+      refreshStatus, refreshHealth, recheckHealth, notify, clearToast, act, tryLock, unlock],
   )
 
   const logValue = useMemo(

@@ -3,10 +3,11 @@
 import React from 'react'
 import {
   Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Chip,
-  Grid, MenuItem, Paper, Stack, TextField, Tooltip, Typography,
+  Divider, Grid, MenuItem, Paper, Stack, TextField, Tooltip, Typography,
 } from '@mui/material'
 import CloudUploadIcon from '@mui/icons-material/CloudUpload'
 import QrCodeIcon from '@mui/icons-material/QrCode'
+import RestartAltIcon from '@mui/icons-material/RestartAlt'
 import AutoModeIcon from '@mui/icons-material/AutoMode'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import { useApp } from './store.jsx'
@@ -16,7 +17,6 @@ import { aggregateJudges, badgeJudgeErrors, achievementJudgeErrors } from './sco
 import {
   Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip,
 } from './components.jsx'
-
 // ---- 人类可读的枚举（把"填数字"变成"选名字"）----
 const LEVELS = [
   { v: 0, name: 'Basic' },
@@ -74,19 +74,6 @@ function rankFromAchievement(pct) {
   if (pct >= 60) return 1       // C
   return 0                      // D
 }
-// DX 星级：dx_score / (3 × total_notes)，满分 5 星
-// 实测档位（2026-10-28）：≥0.97→5星 0.95→4星 0.93→3星 0.90→2星 0.85→1星
-function starsFromDx(dx, totalNotes) {
-  if (!totalNotes) return 0
-  const ratio = dx / (3 * totalNotes)
-  if (ratio >= 0.97) return 5
-  if (ratio >= 0.95) return 4
-  if (ratio >= 0.93) return 3
-  if (ratio >= 0.90) return 2
-  if (ratio >= 0.85) return 1
-  return 0
-}
-
 
 // 表单初值 = Astral config.py.example 的默认值（真机 2026-10-05 样本）
 const EMPTY = {
@@ -95,7 +82,7 @@ const EMPTY = {
   track_no: 1,
   version_int: 1056000,
   version_str: '1.56.00',
-  achievement: '',
+ achievement: '',             // '' = 未填；0 = 本局失败 / 伪清除（合法值，必须显式填）
   deluxscore: 0,
   score_rank: 0,
   is_clear: false,
@@ -147,15 +134,12 @@ export default function UpsertPage() {
   const [form, setForm] = React.useState(EMPTY)
   const [judge, setJudge] = React.useState(JUDGE_DEFAULTS)
   const [confirm, setConfirm] = React.useState(false)
-  const confirmRef = React.useRef(false)
-  confirmRef.current = confirm
+  const confirmRef = React.useRef(confirm)
+  React.useEffect(() => { confirmRef.current = confirm }, [confirm])
   const [extra, setExtra] = React.useState('')
   const [verify, setVerify] = React.useState(true)
-  const [cooldown, setCooldown] = React.useState('')
   const [result, setResult] = React.useState(null)
 
-  // ---- 简易模式状态 ----
-  const [simpleMode, setSimpleMode] = React.useState(true)
   // ★ 达成率单一真源 = form.achievement（×10000 整数）。
   //   之前用独立的 simpleAchv 字符串状态，导致"输入 150% 但 form 里还是 99%"
   //   的校验错位。现在输入框直接读写 form.achievement。
@@ -193,9 +177,9 @@ export default function UpsertPage() {
   const judgeDirtyRef = React.useRef(false)
   const judgeEditSeqRef = React.useRef(0)
   const comboDirtyRef = React.useRef(comboDirty)
-  comboDirtyRef.current = comboDirty
+  React.useEffect(() => { comboDirtyRef.current = comboDirty }, [comboDirty])
   const advDirtyRef = React.useRef(advDirty)
-  advDirtyRef.current = advDirty
+  React.useEffect(() => { advDirtyRef.current = advDirty }, [advDirty])
   const countsEditedRef = React.useRef(new Set())
   const loadedChartRef = React.useRef('')
   const markAdvDirty = (field) => setAdvDirty((d) => (d[field] ? d : { ...d, [field]: true }))
@@ -284,7 +268,8 @@ export default function UpsertPage() {
       setForm((f) => ({ ...f, combo_status: 0 }))
       setComboDirty(false)
     }
-  }, [achvPct])
+    // ★ 依赖是完整的：两个分支都有等值守卫（已 4 返回原 f / 仅 4→0），不会成环
+  }, [achvPct, form.combo_status])
 
   // 用户改徽章：选 AP+ 时补齐达成率 101（其余档位不动达成率）
   function onComboChange(v) {
@@ -334,8 +319,10 @@ export default function UpsertPage() {
   const missTotalNow = Object.values(judge).reduce((sum, row) => sum + (Number(row?.Miss) || 0), 0)
   // 反推输入快照（每渲染刷新）：响应落地时与请求时快照比对，旧响应丢弃（MF-09）
   const deriveInputRef = React.useRef('')
-  deriveInputRef.current = JSON.stringify(
-    [achvPct, countsNum, simpleStars, form.music_id, form.music_level])
+  React.useEffect(() => {
+    deriveInputRef.current = JSON.stringify(
+      [achvPct, countsNum, simpleStars, form.music_id, form.music_level])
+  })
 
   // 最大连击跟着当前判定总数自动填。全连档必须等于总数；
   // 没选徽章时也先填总数，避免字段一直停在 0。
@@ -426,6 +413,9 @@ export default function UpsertPage() {
     return ''
   }
 
+  // applyDerived 定义在后面：通过 ref 调用，避免在声明前直接引用（react-hooks/immutability）
+  const applyDerivedRef = React.useRef(null)
+
   async function deriveDistribution({ silent = false } = {}) {
     if (!session?.logged_in) {
       if (!silent) notify('error', '只读预览不能反推判定，请先登录')
@@ -485,7 +475,7 @@ export default function UpsertPage() {
         setDeriveResult(out.result)
         const best = out.result.rows?.[0]
         if (best) {
-          const written = applyDerived(best, out.result.target_pct ?? pct)
+          const written = applyDerivedRef.current(best, out.result.target_pct ?? pct)
           if (!written) {
             setDeriveNote('反推结果判定矩阵异常，未写入表单，请重试或手动分配判定')
             if (!silent) notify('error', '反推结果判定矩阵异常，未写入表单')
@@ -504,8 +494,9 @@ export default function UpsertPage() {
   }
 
   // 自动反推：达成率、物量或星级变了就重新算。输入过程中等 0.6 秒，避免每个数字都请求。
+  // ★ latest-ref 模式：ref 赋值放 effect 里做（渲染期写 ref 是 react-hooks/refs 禁止的）
   const deriveRef = React.useRef(deriveDistribution)
-  deriveRef.current = deriveDistribution
+  React.useEffect(() => { deriveRef.current = deriveDistribution })
   React.useEffect(() => {
     if (!autoDerive || confirm || !session?.logged_in) return undefined
     if (achvPct == null || achvPct === 0) return undefined
@@ -582,7 +573,7 @@ export default function UpsertPage() {
       ...f,
       achievement: Math.round(achv * 10000),
       deluxscore: advDirtyRef.current.deluxscore ? f.deluxscore : dx,
-      score_rank: advDirtyRef.current.score_rank ? f.score_rank : deriveRank(achv),
+      score_rank: advDirtyRef.current.score_rank ? f.score_rank : rankFromAchievement(achv),
       is_clear: advDirtyRef.current.is_clear ? f.is_clear : achv >= 80,
       // 有 Miss 时最大连击填合法上限（总数-Miss），不再无条件填总数；手改过则保留
       max_combo: advDirtyRef.current.max_combo
@@ -594,11 +585,7 @@ export default function UpsertPage() {
     }))
     return true
   }
-
-  // 从达成率反推评级档（协议映射）
-  function deriveRank(achv) {
-    return rankFromAchievement(achv)
-  }
+  React.useEffect(() => { applyDerivedRef.current = applyDerived })
 
   function buildPlay() {
     // ★ 表单里允许留空（输入框可清空），但报文必须是数字 ——
@@ -672,7 +659,7 @@ export default function UpsertPage() {
     const next = { tap: empty(), hold: empty(), slide: empty(), touch: empty(), break: empty() }
 
     if (achv === 0) {
-      // 伪清除：全 Miss（与联动同口径，fill 不得覆盖成全 Great）
+      // 伪清除：全 Miss（与联动同口径，fill 不得覆盖成全 Great；0 分却"一次 Miss 都没有"会被服务端判为矛盾数据整包丢弃）
       for (const k of Object.keys(alloc)) next[k].Miss = alloc[k]
     } else if (combo === 4) {
       // AP+：全部 CP
@@ -722,7 +709,7 @@ export default function UpsertPage() {
   }
 
   const fillRef = React.useRef(autoFillJudges)
-  fillRef.current = autoFillJudges
+  React.useEffect(() => { fillRef.current = autoFillJudges })
   React.useEffect(() => {
     // derive 与 fill 二选一：autoDerive 开时只跑 derive，fill 只作关闭时的回退（MF-09）
     if (autoDerive || confirm || totalNotes <= 0 || achvPct == null || achvPct === 0) return undefined
@@ -895,7 +882,6 @@ export default function UpsertPage() {
       extra,
       verify,
       overwriteScores,
-      cooldown,
       simpleCounts: { ...simpleCounts },
       loadedChartKey,
       manualCountsOk,
@@ -936,8 +922,7 @@ export default function UpsertPage() {
             confirm: send,
             verify_landing: snapshot ? snapshot.verify : verify,
             overwrite_scores: snapshot ? snapshot.overwriteScores : overwriteScores,
-            cooldown_sec: (snapshot ? snapshot.cooldown : cooldown) === ''
-              ? null : Number(snapshot ? snapshot.cooldown : cooldown),
+            cooldown_sec: null,
           }),
         {
           successText: send ? '已真实上传（不可撤销）' : '预检完成：未发包',
@@ -963,7 +948,7 @@ export default function UpsertPage() {
   const formErrors = validateForm()
 
   // 确认框展示与提交同源于打开时冻结的快照（SF-54）
-  const confirmView = confirmSnapshot ?? { form, judge, extra, verify, overwriteScores, cooldown }
+  const confirmView = confirmSnapshot ?? { form, judge, extra, verify, overwriteScores }
   const confirmJudgeTotal = Object.values(confirmView.judge || {}).reduce(
     (sum, row) => sum + Object.values(row).reduce((a, n) => a + (Number(n) || 0), 0), 0)
 
@@ -1093,7 +1078,7 @@ export default function UpsertPage() {
                 size="small"
               />
               <Typography variant="body2" color="text.secondary">
-                通关：{achvPct >= 80 ? '是' : '否'}（自动）
+                通关：{achvPct >= 80 ? '是' : '否'}
               </Typography>
             </>
           )}
@@ -1113,8 +1098,8 @@ export default function UpsertPage() {
           </Alert>
         )}
 
-        {/* ---- 提交按钮（简单模式主流程终点） ---- */}
-        <Stack direction="row" spacing={2} alignItems="center" sx={{ mt: 2.5, flexWrap: 'wrap', gap: 1 }}>
+        {/* ---- 提交区：两行同质分组 —— 动作行（纯按钮） + 开关行（纯 Toggle），不混排 ---- */}
+        <Stack useFlexGap direction="row" spacing={1.5} alignItems="center" sx={{ mt: 2.5, flexWrap: 'wrap', rowGap: 1 }}>
           <Button variant="outlined" startIcon={<CloudUploadIcon />}
             disabled={busy || readOnly || formErrors.length > 0}
             onClick={() => run(false)}>
@@ -1125,22 +1110,27 @@ export default function UpsertPage() {
             onClick={openConfirm}>
             真实上传
           </Button>
+          {/* ★ 竖分隔线：区分「危险捷径」档 —— 伪清除只是表单快捷方式，非确认类操作 */}
+          <Divider orientation="vertical" flexItem sx={{ mx: 0.5, alignSelf: 'center', height: 24 }} />
+          <Tooltip title="达成率置 0 并开启覆盖模式 —— 上传后这首显示 0.0000% D">
+            <Button variant="text" color="warning" size="small" startIcon={<RestartAltIcon />}
+              disabled={busy || readOnly}
+              onClick={() => {
+                setAchvPct(0)
+                setOverwriteScores(true)
+                notify('info', '已切换为伪清除：达成率 0，上传后这首会变成 0.0000% D')
+              }}>
+              一键伪清除（达成率置 0）
+            </Button>
+          </Tooltip>
+        </Stack>
+
+        {/* ★ 开关行：Toggle 单独一行横排（不与按钮交错） */}
+        <Stack useFlexGap direction="row" spacing={3} alignItems="center" flexWrap="wrap" sx={{ mt: 1.5, rowGap: 1 }}>
           <Toggle label="上传后落库回查" checked={verify} onChange={setVerify}
             hint="发包后重新拉服务器数据，确认真的写进去了。returnCode=1 不代表数据被应用。" />
           <Toggle label="覆盖模式" checked={overwriteScores} onChange={setOverwriteScores}
             hint="允许把已有成绩改低（达成率填 0 = 伪清除：记录仍在、数值归零）。默认关闭 —— 关闭时低于已有的成绩会被忽略。" />
-          <Button
-            variant="outlined" color="warning" size="small"
-            disabled={busy || readOnly}
-            onClick={() => {
-              setAchvPct(0)
-              setOverwriteScores(true)
-              notify('info', '已切换为伪清除：达成率 0，上传后这首会变成 0.0000% D')
-            }}
-            sx={{ alignSelf: 'flex-start' }}
-          >
-            一键伪清除（达成率置 0）
-          </Button>
         </Stack>
 
 
@@ -1200,7 +1190,7 @@ export default function UpsertPage() {
         <Typography variant="subtitle2" sx={{ mt: 2.5, mb: 1, color: 'primary.main' }}>成绩</Typography>
         {/* ---- 可选工具：判定分布反推 ---- */}
         <Paper variant="outlined" sx={{ p: 2, mb: 2, borderRadius: '12px' }}>
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1.5, gap: 1 }}>
+          <Stack useFlexGap direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1.5, gap: 1 }}>
             <AutoModeIcon sx={{ color: 'primary.main' }} />
             <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
               判定分布反推
@@ -1248,7 +1238,7 @@ export default function UpsertPage() {
           </Grid>
 
           {/* 2. 目标成绩（来自上方「目标成绩」区）→ 生成 */}
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ gap: 1 }}>
+          <Stack useFlexGap direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ gap: 1 }}>
             <Typography variant="caption" color="text.secondary">
               2. 目标 {achvPct == null ? '（未填达成率）' : `${achvPct}%`}
               {simpleStars !== 'any' ? ` · ★${simpleStars}` : ''} → 生成 25 格判定
@@ -1381,7 +1371,7 @@ export default function UpsertPage() {
         <Typography variant="subtitle2" sx={{ mt: 2.5, mb: 1, color: 'primary.main' }}>
           判定明细（每类音符各判定的数量）
         </Typography>
-        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1, gap: 1 }}>
+        <Stack useFlexGap direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1, gap: 1 }}>
           <Typography variant="caption" color="text.secondary">
             25 个判定字段，五类之和必须等于总物量（当前 {Number(form.total_combo) || 0}）。
           </Typography>
@@ -1434,8 +1424,7 @@ export default function UpsertPage() {
           本局带来的变化（增量）
         </Typography>
         <Alert severity="info" sx={{ mb: 1.5 }}>
-          总游玩次数和这首歌的游玩次数默认各 +1，和真机结算一致。
-          改成 0 时条目仍会回传，但服务器可能把整包当成「这局没变化」丢掉。
+          全部填 0 时整包可能被服务器当成「这局没变化」丢掉。
         </Alert>
         <Grid container spacing={1.5}>
           <Grid item xs={12} sm={6} lg={3}>
@@ -1460,7 +1449,7 @@ export default function UpsertPage() {
           extra_data（额外塞节点，可选）
         </Typography>
         <TextField2
-          label='JSON，键必须是 36 个节点之一，例如 {"userKaleidxScopeList":[...], "isNewKaleidxScopeList":"1"}'
+          label='extra_data JSON（键必须是 36 个节点之一）'
           value={extra}
           onChange={setExtra}
           multiline
@@ -1468,7 +1457,8 @@ export default function UpsertPage() {
           maxRows={10}
           placeholder="留空 = 不传"
         />
-        <Typography variant="caption" color="text.secondary">
+        <Typography variant="caption" color="text.secondary" sx={{ wordBreak: 'break-all' }}>
+          示例：{'{"userKaleidxScopeList":[...], "isNewKaleidxScopeList":"1"}'} ——
           新增条目请显式传位串 "1"；"0" 表示存量更新。对已存在条目填 1 会 HTTP 500。
         </Typography>
           </AccordionDetails>
@@ -1500,8 +1490,6 @@ export default function UpsertPage() {
             ['sync_status', SYNC_BADGES.find((b) => b.v === Number(confirmView.form.sync_status))?.name ?? confirmView.form.sync_status],
             ['判定总数 / total_combo', `${confirmJudgeTotal} / ${confirmView.form.total_combo}`],
             ['max_combo', confirmView.form.max_combo],
-            ['冷却 cooldown_sec', confirmView.cooldown === '' || confirmView.cooldown == null
-              ? '（不等待）' : confirmView.cooldown],
             ['overwrite_scores', confirmView.overwriteScores ? '是（允许改低已有成绩）' : '否'],
             ['verify_landing', confirmView.verify ? '是（上传后落库回查）' : '否'],
             ['extra_data', confirmView.extra?.trim() ? '有' : '无'],

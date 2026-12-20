@@ -18,7 +18,7 @@ export async function ensureNotifyPermission() {
 }
 
 export function pushNotify(title, body) {
-  let enabled = false
+  let enabled
   try {
     enabled = localStorage.getItem('stella-notify') === '1'
   } catch {
