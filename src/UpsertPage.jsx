@@ -147,6 +147,8 @@ export default function UpsertPage() {
   const [form, setForm] = React.useState(EMPTY)
   const [judge, setJudge] = React.useState(JUDGE_DEFAULTS)
   const [confirm, setConfirm] = React.useState(false)
+  const confirmRef = React.useRef(false)
+  confirmRef.current = confirm
   const [extra, setExtra] = React.useState('')
   const [verify, setVerify] = React.useState(true)
   const [cooldown, setCooldown] = React.useState('')
@@ -163,7 +165,12 @@ export default function UpsertPage() {
   const achvPct = form.achievement === '' || form.achievement == null
     ? null
     : +(Number(form.achievement) / 10000).toFixed(4)
-  const setAchvPct = (v) => set('achievement')(v === '' ? '' : Math.round((Number(v) || 0) * 10000))
+  const setAchvPct = (v) => {
+    const n = Number(v)
+    set('achievement')(v === '' || !Number.isFinite(n) ? '' : Math.round(n * 10000))
+    setDeriveResult(null)
+    setDeriveNote('')
+  }
   const [simpleStars, setSimpleStars] = React.useState('any')       // 目标星级（any=不限）
   const [simpleCounts, setSimpleCounts] = React.useState(
     { tap: 135, hold: 2, slide: 4, touch: 0, break: 1 })            // 物量（内部默认）
@@ -182,6 +189,12 @@ export default function UpsertPage() {
   const deriveSeq = React.useRef(0)
   const runLock = React.useRef(false)
   const judgeDirtyRef = React.useRef(false)
+  const comboDirtyRef = React.useRef(comboDirty)
+  comboDirtyRef.current = comboDirty
+  const advDirtyRef = React.useRef(advDirty)
+  advDirtyRef.current = advDirty
+  const countsEditedRef = React.useRef(new Set())
+  const loadedChartRef = React.useRef('')
   const markAdvDirty = (field) => setAdvDirty((d) => (d[field] ? d : { ...d, [field]: true }))
   const clearAdvDirty = (field) => setAdvDirty((d) => (d[field] ? { ...d, [field]: false } : d))
 
@@ -189,11 +202,13 @@ export default function UpsertPage() {
   React.useEffect(() => {
     const musicId = Number(form.music_id)
     const level = Number(form.music_level)
+    const chartKey = `${form.music_id}:${form.music_level}`
     if (!Number.isInteger(musicId) || musicId <= 0) {
       setChartTitle('')
       return undefined
     }
-    if (confirm) return undefined
+    // 确认打开期间不拉取；同谱面已加载成功不重拉——关确认框不重置判定（6666api DS1214 交叉核对）
+    if (confirmRef.current || loadedChartRef.current === chartKey) return undefined
     let cancelled = false
     const timer = setTimeout(async () => {
       try {
@@ -202,6 +217,8 @@ export default function UpsertPage() {
         const notes = out?.result
         if (cancelled) return
         if (!notes?.counts) throw new Error('谱面物量查询未返回物量')
+        loadedChartRef.current = chartKey
+        countsEditedRef.current.clear()
         setChartStale(false)
         setSimpleCounts(notes.counts)
         setChartTitle(notes.title || '')
@@ -231,7 +248,9 @@ export default function UpsertPage() {
         }))
       } catch {
         if (!cancelled) {
-          // 保留旧物量供手填接管，但明确标记过期并阻断提交（SF-51）
+          // 保留旧物量供手填接管，但明确标记过期并阻断提交（SF-51）；
+          // 手改集合重置：须逐项核对全部五类物量才解除阻断
+          countsEditedRef.current.clear()
           setChartTitle('')
           setChartStale(true)
         }
@@ -269,12 +288,19 @@ export default function UpsertPage() {
     judgeDirtyRef.current = true
     setJudgePendingDerive(false)
     setJudge((j) => ({ ...j, [kind]: { ...j[kind], [box]: value } }))
+    setDeriveResult(null)
+    setDeriveNote('')
   }
 
   function onCountsChange(kind, value) {
     setSimpleCounts((c) => ({ ...c, [kind]: value }))
-    // 手填物量接管：解除 chartInfo 失败的过期阻断（SF-51）
-    setChartStale(false)
+    // 手填物量接管：五类物量全部逐项核对过才解除 chartInfo 失败的过期阻断（SF-51）
+    countsEditedRef.current.add(kind)
+    if (['tap', 'hold', 'slide', 'touch', 'break'].every((k) => countsEditedRef.current.has(k))) {
+      setChartStale(false)
+    }
+    setDeriveResult(null)
+    setDeriveNote('')
   }
 
   const set = (k) => (v) => setForm((f) => ({ ...f, [k]: v }))
@@ -321,33 +347,43 @@ export default function UpsertPage() {
   //   否则会发出「100% 但 isClear=false、scoreRank=0」这种自相矛盾的报文
   //   （2026-10-26 实跑日志已证实该 bug）。
   React.useEffect(() => {
-    if (achvPct == null || !Number.isFinite(achvPct)) return
+    if (achvPct == null || !Number.isFinite(achvPct)) return undefined
     const clear = achvPct === 0
-    setForm((f) => ({
-      ...f,
-      // 高级选项手改值不被联动覆盖（SF-52）；伪清除是显式重置，无条件归零
-      score_rank: clear ? 0 : (advDirty.score_rank ? f.score_rank : rankFromAchievement(achvPct)),
-      is_clear: clear ? false : (advDirty.is_clear ? f.is_clear : achvPct >= 80),
-      combo_status: clear ? 0 : f.combo_status,
-      max_combo: clear ? 0 : f.max_combo,
-      deluxscore: clear ? 0
-        : (advDirty.deluxscore ? f.deluxscore
-          : (simpleStars !== 'any' ? dxFromStars : (f.deluxscore || dxFromStars))),
-    }))
-    if (clear) {
-      setAdvDirty((d) => (d.score_rank || d.is_clear || d.deluxscore || d.max_combo
-        ? { score_rank: false, is_clear: false, deluxscore: false, max_combo: false } : d))
-      setComboDirty(false)
-      if (totalNotes > 0) {
-        // 判定矩阵全部置 Miss（每类 Miss = 该类物量，总数守恒）
-        setJudge((j) => Object.fromEntries(Object.entries(j).map(([name, row]) => [
-          name,
-          { ...row, CriticalPerfect: 0, Perfect: 0, Great: 0, Good: 0, Miss: countsNum[name] },
-        ])))
-        judgeDirtyRef.current = false
-        setJudgePendingDerive(false)
+    // 0% 伪清除的破坏性副作用防抖 800ms：输入 0.5% 时先敲的「0」不立即清判定
+    // （6666api DS1214 交叉核对）；非 0 的派生同步照常立即执行
+    const applySync = () => {
+      setForm((f) => ({
+        ...f,
+        // 高级选项手改值不被联动覆盖（SF-52）；伪清除是显式重置，无条件归零
+        score_rank: clear ? 0 : (advDirty.score_rank ? f.score_rank : rankFromAchievement(achvPct)),
+        is_clear: clear ? false : (advDirty.is_clear ? f.is_clear : achvPct >= 80),
+        combo_status: clear ? 0 : f.combo_status,
+        max_combo: clear ? 0 : f.max_combo,
+        deluxscore: clear ? 0
+          : (advDirty.deluxscore ? f.deluxscore
+            : (simpleStars !== 'any' ? dxFromStars : (f.deluxscore || dxFromStars))),
+      }))
+      if (clear) {
+        setAdvDirty((d) => (d.score_rank || d.is_clear || d.deluxscore || d.max_combo
+          ? { score_rank: false, is_clear: false, deluxscore: false, max_combo: false } : d))
+        setComboDirty(false)
+        if (totalNotes > 0) {
+          // 判定矩阵全部置 Miss（每类 Miss = 该类物量，总数守恒）
+          setJudge((j) => Object.fromEntries(Object.entries(j).map(([name, row]) => [
+            name,
+            { ...row, CriticalPerfect: 0, Perfect: 0, Great: 0, Good: 0, Miss: countsNum[name] },
+          ])))
+          judgeDirtyRef.current = false
+          setJudgePendingDerive(false)
+        }
       }
     }
+    if (!clear) {
+      applySync()
+      return undefined
+    }
+    const timer = setTimeout(applySync, 800)
+    return () => clearTimeout(timer)
   }, [achvPct, totalNotes, simpleStars, advDirty])
 
   function deriveBlockReason(pct) {
@@ -391,6 +427,7 @@ export default function UpsertPage() {
     if (simpleStars !== 'any') targetDx = dxForStar(simpleStars, totalNotes)
     const seq = ++deriveSeq.current
     const snapshot = deriveInputRef.current
+    const judgeDirtyAtStart = judgeDirtyRef.current
     setDeriving(true)
     try {
       const out = await act(
@@ -405,8 +442,14 @@ export default function UpsertPage() {
           }),
         { refresh: false },
       )
-      // 序号/快照守卫：输入已变或已有更新请求时丢弃旧响应（MF-09）
-      if (seq !== deriveSeq.current || snapshot !== deriveInputRef.current) return
+      // 序号/快照守卫：输入已变或已有更新请求时丢弃旧响应（MF-09）；
+      // 确认框打开期间在途响应一律丢弃，防止 applyDerived 在确认期间改表单（SF-54，6666api DS1214 交叉核对发现）
+      if (seq !== deriveSeq.current || snapshot !== deriveInputRef.current || confirmRef.current) return
+      // 在途期间用户手改了判定：丢弃响应，不覆盖手改（6666api DS1214 交叉核对）
+      if (!judgeDirtyAtStart && judgeDirtyRef.current) {
+        setDeriveNote('反推期间判定被手动修改，已丢弃本次反推结果')
+        return
+      }
       if (out?.ok === false) throw new Error(out?.message || '反推失败')
       if (out?.result) {
         setDeriveResult(out.result)
@@ -493,26 +536,30 @@ export default function UpsertPage() {
     })
     judgeDirtyRef.current = false
     setJudgePendingDerive(false)
-    clearAdvDirty('max_combo')
+    // max_combo 手改值不被反推清掉（SF-52）；读 ref 最新值防在途手改被旧闭包覆盖
+    if (!advDirtyRef.current.max_combo) clearAdvDirty('max_combo')
     const preserved = []
-    if (comboDirty) preserved.push('通关徽章')
-    if (advDirty.score_rank) preserved.push('scoreRank')
-    if (advDirty.is_clear) preserved.push('isClear')
-    if (advDirty.deluxscore) preserved.push('DX 分')
+    if (comboDirtyRef.current) preserved.push('通关徽章')
+    if (advDirtyRef.current.score_rank) preserved.push('scoreRank')
+    if (advDirtyRef.current.is_clear) preserved.push('isClear')
+    if (advDirtyRef.current.deluxscore) preserved.push('DX 分')
+    if (advDirtyRef.current.max_combo) preserved.push('最大连击')
     setDeriveNote(preserved.length
       ? `反推已更新判定；${preserved.join('、')}保留你的手动选择，请核对与判定的一致性`
       : '')
     setForm((f) => ({
       ...f,
       achievement: Math.round(achv * 10000),
-      deluxscore: advDirty.deluxscore ? f.deluxscore : dx,
-      score_rank: advDirty.score_rank ? f.score_rank : deriveRank(achv),
-      is_clear: advDirty.is_clear ? f.is_clear : achv >= 80,
-      // 有 Miss 时最大连击填合法上限（总数-Miss），不再无条件填总数
-      max_combo: missTotal === 0 ? judgeTotal : Math.max(0, judgeTotal - missTotal),
+      deluxscore: advDirtyRef.current.deluxscore ? f.deluxscore : dx,
+      score_rank: advDirtyRef.current.score_rank ? f.score_rank : deriveRank(achv),
+      is_clear: advDirtyRef.current.is_clear ? f.is_clear : achv >= 80,
+      // 有 Miss 时最大连击填合法上限（总数-Miss），不再无条件填总数；手改过则保留
+      max_combo: advDirtyRef.current.max_combo
+        ? f.max_combo
+        : (missTotal === 0 ? judgeTotal : Math.max(0, judgeTotal - missTotal)),
       // 用户手改过徽章则保留（校验会拦矛盾组合），否则按矩阵推导；
       // sync_status 是双人徽章，反推不重置（SF-47）
-      combo_status: comboDirty ? f.combo_status : combo,
+      combo_status: comboDirtyRef.current ? f.combo_status : combo,
     }))
     return true
   }
@@ -629,10 +676,12 @@ export default function UpsertPage() {
     setJudge(next)
     judgeDirtyRef.current = false
     setJudgePendingDerive(false)
-    clearAdvDirty('max_combo')
+    if (!advDirtyRef.current.max_combo) clearAdvDirty('max_combo')
     const missTotal = Object.values(next).reduce((sum, row) => sum + row.Miss, 0)
     set('total_combo')(total)
-    set('max_combo')(missTotal === 0 ? total : Math.max(0, total - missTotal))
+    if (!advDirtyRef.current.max_combo) {
+      set('max_combo')(missTotal === 0 ? total : Math.max(0, total - missTotal))
+    }
     if (!silent) notify('success', `已按物量 ${total} 分配判定（徽章档 ${combo}，达成率 ${achv}%）`)
   }
 
@@ -643,7 +692,8 @@ export default function UpsertPage() {
     if (autoDerive || confirm || totalNotes <= 0 || achvPct == null || achvPct === 0) return undefined
     const timer = setTimeout(() => { fillRef.current({ silent: true }) }, 700)
     return () => clearTimeout(timer)
-  }, [autoDerive, confirm, totalNotes, achvPct, form.combo_status])
+  }, [autoDerive, confirm, totalNotes, achvPct, form.combo_status,
+    countsNum.tap, countsNum.hold, countsNum.slide, countsNum.touch, countsNum.break])
 
   // ★ 提交前的字段校验（与服务端 validate_play 同源规则，做即时反馈）
   //   返回错误字符串数组，空数组 = 通过
@@ -786,7 +836,10 @@ export default function UpsertPage() {
   }
 
   function openConfirm() {
-    // 打开确认时冻结快照：确认期间 auto effect 已暂停，提交只用快照（SF-54）
+    // 打开确认时冻结快照：确认期间 auto effect 已暂停，提交只用快照（SF-54）；
+    // 同时作废在途 derive 响应，防止其在确认期间落地改表单（6666api DS1214 交叉核对）
+    deriveSeq.current += 1
+    setDeriving(false)
     setConfirmSnapshot({
       form: { ...form },
       judge: JSON.parse(JSON.stringify(judge)),
@@ -864,7 +917,7 @@ export default function UpsertPage() {
       {chartStale && (
         <Alert severity="warning" sx={{ mb: 2, borderRadius: '12px' }}>
           谱面物量未取到：当前物量/判定为旧值或手填值，与所选歌曲/难度可能不匹配。
-          修正歌曲/难度重新取数，或手动填写物量接管后才能上传。
+          修正歌曲/难度重新取数，或逐项核对并手动填写全部五类物量（tap/hold/slide/touch/break）接管后才能上传。
         </Alert>
       )}
 
