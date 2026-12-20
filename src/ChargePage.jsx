@@ -125,6 +125,10 @@ export default function ChargePage() {
     if (!loginStillMatches(userId)) return
     // 空 ticketId 时发送确认绑定的 chargeId，使提交载荷与确认目标一致（不依赖服务端自动选票）
     const payloadTicketId = targetTicketId === '' ? (targetChargeId ?? null) : Number(targetTicketId)
+    if (payloadTicketId == null) {
+      notify('error', '没有可消耗的功能票')
+      return
+    }
     const out = await act(
       () => api.chargeUse({ ticket_id: payloadTicketId, confirm: send }),
       { successText: send ? '已消耗' : '预检完成：未发包' },
@@ -147,6 +151,10 @@ export default function ChargePage() {
   function openUseConfirm() {
     if (!session?.logged_in) {
       notify('error', '请先登录后再操作。')
+      return
+    }
+    if (ticketId === '' && held.length === 0) {
+      notify('error', '没有可消耗的功能票')
       return
     }
     const targetChargeId = ticketId === '' ? held[0]?.chargeId : Number(ticketId)

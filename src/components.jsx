@@ -511,6 +511,7 @@ export function DangerConfirm({ open, title, body, confirmWord, onCancel, onOk, 
   const dark = mode === 'dark'
   const [fired, setFired] = React.useState(false)
   const firedRef = React.useRef(false)
+  const [confirming, setConfirming] = React.useState(false)
   const confirmingRef = React.useRef(false)
   const wasOpenRef = React.useRef(false)
 
@@ -518,6 +519,7 @@ export function DangerConfirm({ open, title, body, confirmWord, onCancel, onOk, 
     if (open && !wasOpenRef.current) {
       firedRef.current = false
       confirmingRef.current = false
+      setConfirming(false)
       setFired(false)
     }
     wasOpenRef.current = open
@@ -532,11 +534,13 @@ export function DangerConfirm({ open, title, body, confirmWord, onCancel, onOk, 
 
     if (API_QUERY_FOREIGN) {
       confirmingRef.current = true
+      setConfirming(true)
       try {
         const allowed = await confirmForeignApi('此操作')
         if (!allowed) return
       } finally {
         confirmingRef.current = false
+        setConfirming(false)
       }
     }
 
@@ -545,7 +549,7 @@ export function DangerConfirm({ open, title, body, confirmWord, onCancel, onOk, 
     onOk()
   }
 
-  const locked = busy || fired || confirmingRef.current
+  const locked = busy || fired || confirming
 
   return (
     <Dialog open={open} onClose={locked ? undefined : onCancel} maxWidth="sm" fullWidth>

@@ -93,7 +93,9 @@ export default function SnapshotPage() {
     if (seq === viewSeq.current) setSavedBusy(null)
   }
 
-  React.useEffect(() => { refreshSaved() }, [])
+  React.useEffect(() => {
+    if (session?.logged_in) refreshSaved()
+  }, [session?.logged_in])
 
   // 渲染期账号校验：账号切换后 effect 清理前的一帧也不展示旧账号会话快照
   const visibleViewed = viewed && (viewed.source === 'saved' || viewed.user_id === userId) ? viewed : null

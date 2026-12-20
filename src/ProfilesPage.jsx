@@ -169,6 +169,10 @@ export default function ProfilesPage() {
 
       if (written === false) {
         notify('error', '后端返回未写入（written=false），未标记为生效')
+        setLastFailure({ at, profileName: p.name })
+      } else if (written === null) {
+        notify('warning', '后端未确认写入（无 written 字段），未标记为生效')
+        setLastFailure({ at, profileName: p.name })
       } else {
         setActive(p.id)
         setLastFailure(null)

@@ -359,6 +359,8 @@ function DeliverySection({ busy, act, notify }) {
 
   async function list() {
     if (inFlightRef.current) return
+    // 清单请求携带 keychip：?api= 指向第三方时先确认目标（确认在占用 inFlight 之前，拒绝不留锁）
+    if (API_QUERY_FOREIGN && !(await confirmForeignApi('查询投递清单（携带 keychip）'))) return
     inFlightRef.current = true
     try {
       const params = { keychip: keychip.trim() || null, ver: ver.trim() || null }
@@ -415,7 +417,7 @@ function DeliverySection({ busy, act, notify }) {
       return
     }
 
-    const indexes = [...picked].sort()
+    const indexes = [...picked].sort((a, b) => Number(a) - Number(b))
     const summaryParams = { listParams, indexes, out: cleanOutDir || null }
     const summaryKey = JSON.stringify(summaryParams)
     // 下载请求携带 keychip：?api= 指向第三方时先确认目标

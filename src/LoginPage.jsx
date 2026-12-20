@@ -109,8 +109,10 @@ export default function LoginPage() {
       const out = await act(() => api.login(qr.trim(), pullSnapshot), {
         successText: '登录成功，会话已就绪',
       })
-      if (out?.result) setLastResult(out.result)
-      setQr('')
+      if (out?.result) {
+        setLastResult(out.result)
+        setQr('')
+      }
     } finally {
       loginRef.current = false
     }
