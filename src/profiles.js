@@ -12,7 +12,7 @@
 //   { id, name, client_id, region_id, place_id, place_name, region_name,
 //     note, created_at, updated_at }
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, API_BASE } from './api.js'
 
 export const LS_KEY = 'astral-machine-profiles'
@@ -29,9 +29,109 @@ export function blankProfile() {
   return { client_id: '', region_id: 0, place_id: 0, place_name: '', region_name: '' }
 }
 
+// 统一输入类型，避免异常值进入预设状态。
+export function coerceProfileString(v) {
+  if (typeof v === 'string') return v
+  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : null
+  if (typeof v === 'boolean') return String(v)
+  if (v === null || v === undefined) return ''
+  return null
+}
+
+// 统一 ID 数字格式，避免配置片段出现 NaN。
+export function parseProfileInt(v) {
+  if (v === undefined || v === null) return 0
+  if (typeof v === 'number') {
+    return v >= 0 && Number.isSafeInteger(v) ? v : null
+  }
+  if (typeof v === 'string') {
+    const text = v.trim()
+    if (!text) return 0
+    if (!/^\d+$/.test(text)) return null
+    const number = Number(text)
+    return Number.isSafeInteger(number) ? number : null
+  }
+  return null
+}
+
+// 只保留已知字段，阻断对象、数组等异常值。
+export function sanitizeProfile(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const proto = Object.getPrototypeOf(raw)
+  if (proto !== Object.prototype && proto !== null) return null
+  if (Object.keys(raw).length === 0) return null
+
+  const clientId = coerceProfileString(raw.client_id)
+  const placeName = coerceProfileString(raw.place_name)
+  const regionName = coerceProfileString(raw.region_name)
+  const name = coerceProfileString(raw.name)
+  const note = coerceProfileString(raw.note)
+  const regionId = parseProfileInt(raw.region_id)
+  const placeId = parseProfileInt(raw.place_id)
+
+  if (clientId === null || placeName === null || regionName === null
+      || name === null || note === null || regionId === null || placeId === null) {
+    return null
+  }
+
+  const now = Date.now()
+  const createdAt = typeof raw.created_at === 'number'
+    && Number.isFinite(raw.created_at) && raw.created_at > 0
+    ? Math.floor(raw.created_at) : now
+  const updatedAt = typeof raw.updated_at === 'number'
+    && Number.isFinite(raw.updated_at) && raw.updated_at > 0
+    ? Math.floor(raw.updated_at) : now
+
+  return {
+    id: typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : undefined,
+    name,
+    client_id: clientId,
+    region_id: regionId,
+    place_id: placeId,
+    place_name: placeName,
+    region_name: regionName,
+    note,
+    created_at: createdAt,
+    updated_at: updatedAt,
+  }
+}
+
+function createProfileId() {
+  return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+}
+
+// 清洗导入和存储列表，并为缺失或重复的 ID 生成唯一值。
+export function sanitizeProfileList(list) {
+  const profiles = []
+  const seen = new Set()
+  let dropped = 0
+
+  for (const raw of list) {
+    const clean = sanitizeProfile(raw)
+    if (!clean) {
+      dropped += 1
+      continue
+    }
+
+    let profile = clean
+    if (!profile.id || seen.has(profile.id)) {
+      let id = createProfileId()
+      while (seen.has(id)) id = createProfileId()
+      profile = { ...profile, id }
+    }
+
+    seen.add(profile.id)
+    profiles.push(profile)
+  }
+
+  return { profiles, dropped }
+}
+
 export function deriveKeychip(p) {
-  if (!p?.client_id) return ''
-  return p.client_id.slice(0, 4) + '-' + p.client_id.slice(4) + String(p.place_id || 0)
+  const clientId = coerceProfileString(p?.client_id)
+  if (!clientId) return ''
+  const placeId = parseProfileInt(p?.place_id)
+  return clientId.slice(0, 4) + '-' + clientId.slice(4) + String(placeId === null ? 0 : placeId)
 }
 
 function load() {
@@ -39,7 +139,7 @@ function load() {
     const raw = localStorage.getItem(LS_KEY)
     if (!raw) return []
     const arr = JSON.parse(raw)
-    return Array.isArray(arr) ? arr : []
+    return Array.isArray(arr) ? sanitizeProfileList(arr).profiles : []
   } catch {
     return []
   }
@@ -59,6 +159,7 @@ function loadActive() {
 
 export function useProfiles() {
   const [profiles, setProfiles] = useState(load)
+  const profilesRef = useRef(profiles)
   const [activeId, setActiveId] = useState(loadActive)
 
   useEffect(() => { save(profiles) }, [profiles])
@@ -72,30 +173,48 @@ export function useProfiles() {
   }, [])
 
   const upsert = useCallback((profile) => {
-    let result = profile
-    setProfiles((prev) => {
-      const now = Date.now()
-      if (profile.id) {
-        const next = prev.map((p) =>
-          p.id === profile.id ? { ...p, ...profile, updated_at: now } : p)
-        result = next.find((p) => p.id === profile.id)
-        return next
-      }
-      const created = {
-        ...blankProfile(),
-        ...profile,
-        id: 'p' + now.toString(36) + Math.random().toString(36).slice(2, 6),
+    const clean = sanitizeProfile(profile)
+    if (!clean) return null
+
+    const current = profilesRef.current
+    const now = Date.now()
+    let result
+    let next
+
+    if (clean.id) {
+      const existing = current.find((p) => p.id === clean.id)
+      result = existing
+        ? { ...existing, ...clean, id: clean.id, created_at: existing.created_at, updated_at: now }
+        : { ...clean, created_at: clean.created_at || now, updated_at: now }
+      next = existing
+        ? current.map((p) => p.id === clean.id ? result : p)
+        : [...current, result]
+    } else {
+      result = {
+        ...clean,
+        id: createProfileId(),
         created_at: now,
         updated_at: now,
       }
-      result = created
-      return [...prev, created]
-    })
+      next = [...current, result]
+    }
+
+    profilesRef.current = next
+    setProfiles(next)
     return result
   }, [])
 
   const remove = useCallback((id) => {
-    setProfiles((prev) => prev.filter((p) => p.id !== id))
+    const next = profilesRef.current.filter((p) => p.id !== id)
+    profilesRef.current = next
+    setProfiles(next)
+
+    let active = ''
+    try { active = localStorage.getItem(ACTIVE_KEY) || '' } catch { /* ignore */ }
+    if (active === id) {
+      try { localStorage.removeItem(ACTIVE_KEY) } catch { /* ignore */ }
+    }
+    // localStorage 不可用时也要清状态，避免 activeId 指向已删预设
     setActiveId((cur) => (cur === id ? '' : cur))
   }, [])
 
@@ -110,33 +229,53 @@ export function exportProfiles(profiles) {
   const blob = new Blob([JSON.stringify({ app: 'astral-webui', version: 1, profiles }, null, 2)],
     { type: 'application/json' })
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
+  const url = URL.createObjectURL(blob)
+  a.href = url
   a.download = 'astral-machine-profiles.json'
+  document.body.appendChild(a)
   a.click()
-  URL.revokeObjectURL(a.href)
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export async function importProfiles(file) {
   const text = await file.text()
   const data = JSON.parse(text)
-  const list = Array.isArray(data) ? data : data.profiles
+  const list = Array.isArray(data) ? data : data?.profiles
   if (!Array.isArray(list)) throw new Error('文件里没有 profiles 数组')
-  return list
-    .filter((p) => p && typeof p === 'object')
-    .map((p) => ({ ...blankProfile(), ...p, id: undefined, created_at: Date.now(), updated_at: Date.now() }))
+
+  const prepared = list.map((p) => (
+    p !== null && typeof p === 'object' && !Array.isArray(p)
+      ? { ...p, id: undefined }
+      : p
+  ))
+  const result = sanitizeProfileList(prepared)
+  const now = Date.now()
+
+  return {
+    profiles: result.profiles.map((p) => ({
+      ...p,
+      created_at: now,
+      updated_at: now,
+    })),
+    dropped: result.dropped,
+  }
 }
 
 // ---- 生成 config.py 片段（后端不支持写盘时的降级方案）-----------------------
 
 export function toConfigSnippet(p) {
-  const q = (s) => JSON.stringify(String(s ?? ''))
+  const q = (s) => JSON.stringify(coerceProfileString(s) ?? '')
+  const regionId = parseProfileInt(p?.region_id)
+  const placeId = parseProfileInt(p?.place_id)
+
   return [
     '# ---- 第二节「机台与店铺标识」----',
-    'CLIENT_ID = ' + q(p.client_id),
-    'REGION_ID = ' + Number(p.region_id || 0),
-    'PLACE_ID = ' + Number(p.place_id || 0),
-    'PLACE_NAME = ' + q(p.place_name),
-    'REGION_NAME = ' + q(p.region_name),
+    'CLIENT_ID = ' + q(p?.client_id),
+    'REGION_ID = ' + (regionId === null ? 0 : regionId),
+    'PLACE_ID = ' + (placeId === null ? 0 : placeId),
+    'PLACE_NAME = ' + q(p?.place_name),
+    'REGION_NAME = ' + q(p?.region_name),
     '# KEYCHIP_ID 由上面两个值推导，不要手改：',
     '# KEYCHIP_ID = ' + JSON.stringify(deriveKeychip(p)),
   ].join('\n')

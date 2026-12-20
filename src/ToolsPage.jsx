@@ -34,35 +34,138 @@ function ReincarnateSection({ session, busy, act, notify }) {
   const [wait, setWait] = React.useState(5)
   const [cloneIdentity, setCloneIdentity] = React.useState(false)
   const [confirm, setConfirm] = React.useState(false)
+  const [pendingParams, setPendingParams] = React.useState(null)
   const [result, setResult] = React.useState(null)
+  const [failedAt, setFailedAt] = React.useState(null)
   const [saved, setSaved] = React.useState(null)
+  const [savedError, setSavedError] = React.useState(null)
+  const [savedLoading, setSavedLoading] = React.useState(false)
+  const inFlightRef = React.useRef(false)
 
-  React.useEffect(() => {
-    api.snapshots().then((r) => setSaved(r.result)).catch(() => {})
+  // 仅检查路径基本格式，不推断服务端路径边界。
+  function buildReincParams() {
+    const cleanSrcJson = srcJson.trim()
+    const cleanSrcQr = srcQr.trim()
+    const cleanDstQr = dstQr.trim()
+    if (!cleanDstQr) return { ok: false, error: '请填写目标账号二维码' }
+    if (cleanSrcJson && cleanSrcQr) {
+      return { ok: false, error: '源 JSON 与源二维码只能填一个，请清空其一' }
+    }
+    if (!cleanSrcJson && !cleanSrcQr) {
+      return { ok: false, error: 'src_json 和 src_qr 至少要给一个' }
+    }
+    if (cleanSrcJson && /[\u0000-\u001f]/.test(cleanSrcJson)) {
+      return { ok: false, error: '源 JSON 路径含非法字符' }
+    }
+    if (cleanSrcJson && !/\.json$/i.test(cleanSrcJson)) {
+      return { ok: false, error: '源 JSON 路径应以 .json 结尾' }
+    }
+
+    const isIntegerValue = (value) =>
+      value !== '' && value !== null && value !== undefined && Number.isSafeInteger(Number(value))
+    if (!isIntegerValue(perPacket) || ![1, 3, 4].includes(Number(perPacket))) {
+      return { ok: false, error: '每包曲目数只能是 1 / 3 / 4' }
+    }
+    if (!isIntegerValue(limit) || Number(limit) < 0) {
+      return { ok: false, error: '请填写迁移数量（0 表示全部）' }
+    }
+    if (!isIntegerValue(wait) || Number(wait) < 0 || Number(wait) > 3600) {
+      return { ok: false, error: '等待秒数须为 0 到 3600 的整数' }
+    }
+
+    return {
+      ok: true,
+      params: {
+        src_json: cleanSrcJson || null,
+        src_qr: cleanSrcQr || null,
+        dst_qr: cleanDstQr,
+        limit: Number(limit),
+        per_packet: Number(perPacket),
+        wait: Number(wait),
+        clone_identity: cloneIdentity,
+      },
+    }
+  }
+
+  const loadSnapshots = React.useCallback(async (isCancelled = () => false) => {
+    setSavedLoading(true)
+    try {
+      const r = await api.snapshots()
+      if (isCancelled()) return
+      if (!Array.isArray(r?.result)) {
+        setSaved([])
+        setSavedError('快照列表格式异常')
+        return
+      }
+      setSaved(r.result.filter((s) =>
+        s && typeof s === 'object' && (typeof s.user_id === 'number' || typeof s.user_id === 'string')
+      ))
+      setSavedError(null)
+    } catch (e) {
+      if (!isCancelled()) {
+        setSaved([])
+        setSavedError(e.message || '快照加载失败')
+      }
+    } finally {
+      if (!isCancelled()) setSavedLoading(false)
+    }
   }, [])
 
-  async function run(send) {
-    if (!dstQr.trim()) { notify('error', '请填写目标账号二维码'); return }
-    if (!srcJson.trim() && !srcQr.trim()) {
-      notify('error', 'src_json 和 src_qr 至少要给一个'); return
+  React.useEffect(() => {
+    let cancelled = false
+    loadSnapshots(() => cancelled)
+    return () => { cancelled = true }
+  }, [loadSnapshots])
+
+  async function run(send, suppliedParams) {
+    if (inFlightRef.current) return
+    let params = suppliedParams
+    if (!params) {
+      const built = buildReincParams()
+      if (!built.ok) {
+        notify('error', built.error)
+        return
+      }
+      params = built.params
     }
-    const out = await act(
-      () =>
-        api.reincarnate({
-          src_json: srcJson.trim() || null,
-          src_qr: srcQr.trim() || null,
-          dst_qr: dstQr.trim(),
+
+    inFlightRef.current = true
+    try {
+      const out = await act(
+        () => api.reincarnate({
+          ...params,
           plan: !send,
           confirm: send,
-          limit: Number(limit) || 0,
-          per_packet: Number(perPacket) || 4,
-          wait: Number(wait) || 0,
-          clone_identity: cloneIdentity,
         }),
-      { refresh: false, successText: send ? '转生完成' : '计划已生成（未发包）' },
-    )
-    if (out) setResult(out)
+        { refresh: send },
+      )
+      if (!out) {
+        setFailedAt(Date.now())
+        return
+      }
+      setFailedAt(null)
+      const paramsKey = JSON.stringify(params)
+      setResult({ out, params, paramsKey, at: Date.now(), send })
+      const exitCode = out.result?.exit_code
+      if (exitCode === 0) {
+        notify('success', send ? '转生完成' : '计划已生成（未发包）')
+      } else if (typeof exitCode === 'number') {
+        notify('error', `转生失败（exit_code=${exitCode}）`)
+      } else {
+        notify('warning', '请求已返回，但后端未提供 exit_code，无法确认成败')
+      }
+    } finally {
+      inFlightRef.current = false
+    }
   }
+
+  const builtNow = buildReincParams()
+  const currentKey = builtNow.ok ? JSON.stringify(builtNow.params) : null
+  const stale = result && currentKey !== result.paramsKey
+  const resultCode = result?.out?.result?.exit_code
+  const resultSeverity = resultCode === 0
+    ? 'success'
+    : typeof resultCode === 'number' ? 'error' : 'warning'
 
   return (
     <Section
@@ -82,14 +185,29 @@ function ReincarnateSection({ session, busy, act, notify }) {
             value={srcJson}
             onChange={setSrcJson}
             placeholder="data/12345678.json"
-            hint="从 data/ 下已存档的快照读。留空则用下面的源账号二维码联网抓。"
+            disabled={busy}
+            hint="从 data/ 下已存档的快照读。留空则用下面的源账号二维码联网抓；与源二维码二选一，同时填写会被阻断。"
           />
-          {saved?.length > 0 && (
+          {savedLoading && (
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+              正在加载快照列表…
+            </Typography>
+          )}
+          {savedError && (
+            <Alert severity="warning" sx={{ mt: 0.5 }} action={
+              <Button color="inherit" size="small" onClick={() => loadSnapshots()}>
+                重新加载
+              </Button>
+            }>
+              {savedError}
+            </Alert>
+          )}
+          {Array.isArray(saved) && saved.length > 0 && (
             <Stack direction="row" spacing={0.5} sx={{ mt: 0.5, flexWrap: 'wrap', gap: 0.5 }}>
               {saved.map((s) => (
                 <Chip key={s.user_id} size="small" variant="outlined"
                   label={`${s.user_id}.json`}
-                  onClick={() => setSrcJson(`data/${s.user_id}.json`)} />
+                  onClick={() => { setSrcJson(`data/${s.user_id}.json`); setSrcQr('') }} />
               ))}
             </Stack>
           )}
@@ -100,7 +218,8 @@ function ReincarnateSection({ session, busy, act, notify }) {
             value={srcQr}
             onChange={setSrcQr}
             placeholder="SGWCMAID..."
-            hint="会给源账号登录、抓数据、登出。与上面的 JSON 二选一。"
+            disabled={busy}
+            hint="会给源账号登录、抓数据、登出。与源 JSON 二选一，同时填写会被阻断。"
           />
         </Grid>
         <Grid item xs={12}>
@@ -109,21 +228,22 @@ function ReincarnateSection({ session, busy, act, notify }) {
             value={dstQr}
             onChange={setDstQr}
             placeholder="SGWCMAID..."
+            disabled={busy}
           />
         </Grid>
       </Grid>
 
       <Grid container spacing={1.5} sx={{ mt: 1 }}>
         <Grid item xs={6} sm={4} lg={3} xl={2}>
-          <NumField label="每包曲目数" value={perPacket} onChange={setPerPacket}
+          <NumField label="每包曲目数" value={perPacket} onChange={setPerPacket} disabled={busy}
             hint="只能是 1 / 3 / 4 —— 实测恰好 2 首会被服务端拒绝。" />
         </Grid>
         <Grid item xs={6} sm={4} lg={3} xl={2}>
-          <NumField label="只迁前 N 首" value={limit} onChange={setLimit}
+          <NumField label="只迁前 N 首" value={limit} onChange={setLimit} disabled={busy}
             hint="0 = 全部。试跑建议 8。" />
         </Grid>
         <Grid item xs={6} sm={4} lg={3} xl={2}>
-          <NumField label="每次上传前等待(秒)" value={wait} onChange={setWait} hint="贴近真机节奏" />
+          <NumField label="每次上传前等待(秒)" value={wait} onChange={setWait} disabled={busy} hint="贴近真机节奏" />
         </Grid>
         <Grid item xs={6} sm={4} lg={3} xl={2}>
           <Box sx={{ pt: 1 }}>
@@ -139,18 +259,42 @@ function ReincarnateSection({ session, busy, act, notify }) {
           生成分批计划（不发包）
         </Button>
         <Button variant="contained" color="error" startIcon={<SwapHorizIcon />} disabled={busy}
-          onClick={() => setConfirm(true)}>
+          onClick={() => {
+            const built = buildReincParams()
+            if (!built.ok) {
+              notify('error', built.error)
+              return
+            }
+            setPendingParams(built.params)
+            setConfirm(true)
+          }}>
           真实迁移
         </Button>
       </Stack>
 
       {result && (
         <Box sx={{ mt: 2 }}>
-          <Alert severity={result.ok ? 'success' : 'error'} sx={{ mb: 1 }}>
-            exit_code = {result.result?.exit_code}（{result.result?.meaning}）
-            {result.result?.plan_only ? ' · 仅计划，未发包' : ' · 已发包'}
+          {stale && (
+            <>
+              <Alert severity="warning" sx={{ mb: 0.5 }}>参数已变更，以下为历史结果</Alert>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
+                结果时间：{new Date(result.at).toLocaleString()}；源：{result.params.src_json || `二维码 ${result.params.src_qr.slice(0, 24)}…`}；每包：{result.params.per_packet}；数量：{result.params.limit === 0 ? '全部' : result.params.limit}；wait：{result.params.wait} 秒
+              </Typography>
+            </>
+          )}
+          {failedAt && (
+            <Alert severity="warning" sx={{ mb: 1 }}>最近一次请求失败，以下为更早的历史结果</Alert>
+          )}
+          <Alert severity={resultSeverity} sx={{ mb: 1 }}>
+            exit_code = {resultCode ?? '未提供'}
+            {result.out.result?.meaning ? `（${result.out.result.meaning}）` : ''}
+            {result.out.result?.plan_only === true
+              ? ' · 仅计划，未发包'
+              : result.out.result?.plan_only === false
+                ? ' · 已发包'
+                : ' · 发包状态未知（后端未提供 plan_only）'}
           </Alert>
-          <JsonBox data={result.result} />
+          <JsonBox data={result.out.result ?? { note: '后端未返回 result 字段' }} />
         </Box>
       )}
 
@@ -160,17 +304,23 @@ function ReincarnateSection({ session, busy, act, notify }) {
         body={{
           main: '即将把源账号数据迁移到目标账号：',
           rows: [
-            ['目标二维码', dstQr.slice(0, 24) + '…'],
-            ['每包曲目数', perPacket],
-            ['迁移数量', limit || '全部'],
-            ['身份克隆', cloneIdentity ? '是' : '否'],
+            ['源账号', pendingParams?.src_json || `二维码 ${(pendingParams?.src_qr || '').slice(0, 24)}…`],
+            ['目标二维码', `${(pendingParams?.dst_qr || '').slice(0, 24)}…`],
+            ['每包曲目数', pendingParams?.per_packet],
+            ['迁移数量', pendingParams?.limit === 0 ? '全部' : pendingParams?.limit],
+            ['每次上传前等待（秒）', pendingParams?.wait],
+            ['身份克隆', pendingParams?.clone_identity ? '是' : '否'],
+            ['当前登录会话', session?.logged_in ? `user ${session.user_id}（迁移后会话将切换）` : '未登录'],
           ],
           detail: '⚠ 该功能在原工程中标记为「已实现（未实跑）」。真实迁移前建议先用 limit=8 小批量试。',
         }}
         confirmWord="确认转生"
         busy={busy}
         onCancel={() => setConfirm(false)}
-        onOk={async () => { setConfirm(false); await run(true) }}
+        onOk={async () => {
+          setConfirm(false)
+          if (pendingParams) await run(true, pendingParams)
+        }}
       />
     </Section>
   )
@@ -187,45 +337,151 @@ function DeliverySection({ busy, act, notify }) {
   const [meta, setMeta] = React.useState(null)
   const [picked, setPicked] = React.useState(() => new Set())
   const [outDir, setOutDir] = React.useState('')
+  const [listParams, setListParams] = React.useState(null)
+  const [listStale, setListStale] = React.useState(false)
+  const [listError, setListError] = React.useState(false)
   const [result, setResult] = React.useState(null)
+  const [failedAt, setFailedAt] = React.useState(null)
+  const inFlightRef = React.useRef(false)
+
+  function invalidateList() {
+    if (items !== null) {
+      setItems(null)
+      setMeta(null)
+      setPicked(new Set())
+      setListParams(null)
+      setResult(null)
+      setListStale(true)
+    }
+  }
 
   async function list() {
-    const out = await act(
-      () => api.deliveryList({ keychip: keychip.trim() || null, ver: ver.trim() || null }),
-      { refresh: false, successText: '清单已获取' },
-    )
-    if (out) {
-      setItems(out.result.items)
-      setMeta(out.result.meta)
+    if (inFlightRef.current) return
+    inFlightRef.current = true
+    try {
+      const params = { keychip: keychip.trim() || null, ver: ver.trim() || null }
+      const out = await act(
+        () => api.deliveryList(params),
+        { refresh: false },
+      )
+      if (!out) {
+        setItems(null)
+        setMeta(null)
+        setPicked(new Set())
+        setListParams(null)
+        setListStale(false)
+        setListError(true)
+        return
+      }
+      if (!Array.isArray(out.result?.items)) {
+        notify('error', '清单格式异常')
+        setItems(null)
+        setMeta(null)
+        setPicked(new Set())
+        setListParams(null)
+        setListStale(false)
+        setListError(true)
+        return
+      }
+      setItems(out.result.items.filter((item) =>
+        item && typeof item === 'object' && (typeof item.idx === 'number' || typeof item.idx === 'string')
+      ))
+      const responseMeta = out.result.meta
+      setMeta(responseMeta && typeof responseMeta === 'object' && !Array.isArray(responseMeta) ? responseMeta : null)
       setPicked(new Set())
+      setListParams(params)
+      setListStale(false)
+      setListError(false)
+    } finally {
+      inFlightRef.current = false
     }
   }
 
   async function download() {
-    if (!picked.size) { notify('error', '请先勾选要下载的包'); return }
-    const out = await act(
-      () =>
-        api.deliveryDownload({
-          indexes: [...picked],
-          out: outDir.trim() || null,
-          keychip: keychip.trim() || null,
-          ver: ver.trim() || null,
+    if (inFlightRef.current) return
+    if (!listParams) {
+      notify('error', '请先重新查清单')
+      return
+    }
+    if (!picked.size) {
+      notify('error', '请先勾选要下载的包')
+      return
+    }
+    const cleanOutDir = outDir.trim()
+    if (/[\u0000-\u001f]/.test(cleanOutDir)) {
+      notify('error', '输出目录含非法字符')
+      return
+    }
+
+    const indexes = [...picked].sort()
+    const summaryParams = { listParams, indexes, out: cleanOutDir || null }
+    const summaryKey = JSON.stringify(summaryParams)
+    inFlightRef.current = true
+    try {
+      const out = await act(
+        () => api.deliveryDownload({
+          indexes,
+          out: cleanOutDir || null,
+          keychip: listParams.keychip,
+          ver: listParams.ver,
         }),
-      { refresh: false, successText: '下载完成' },
-    )
-    if (out) setResult(out)
+        { refresh: false },
+      )
+      if (!out) {
+        setFailedAt(Date.now())
+        return
+      }
+      setFailedAt(null)
+
+      const files = Array.isArray(out.result?.files) ? out.result.files : null
+      const summary = files
+        ? { fileCount: files.length, successCount: files.filter((file) => file?.ok).length }
+        : { fileCount: null, successCount: null }
+      setResult({ out, summary, summaryKey, at: Date.now() })
+      if (!files) {
+        notify('warning', '请求已返回，但后端未提供文件结果')
+      } else {
+        const successCount = summary.successCount
+        const failureCount = files.length - successCount
+        if (failureCount === 0) {
+          notify('success', `下载完成（${files.length} 个文件）`)
+        } else if (successCount === 0) {
+          notify('error', `下载失败：成功 0，失败 ${failureCount}`)
+        } else {
+          notify('warning', `下载完成：成功 ${successCount}，失败 ${failureCount}`)
+        }
+      }
+    } finally {
+      inFlightRef.current = false
+    }
   }
+
+  const currentSummaryKey = JSON.stringify({
+    listParams,
+    indexes: [...picked].sort(),
+    out: outDir.trim() || null,
+  })
+  const resultStale = result && currentSummaryKey !== result.summaryKey
+  const resultFiles = Array.isArray(result?.out?.result?.files) ? result.out.result.files : null
 
   return (
     <Section
       title="更新包下载"
       subtitle="netdelivery.py —— 查 / 下 .app / .opt 更新包（只读，不写任何账号数据）"
     >
+      {listStale && (
+        <Alert severity="info" sx={{ mb: 1 }}>参数已变更，旧清单已失效，请重新查清单</Alert>
+      )}
+      {listError && (
+        <Alert severity="warning" sx={{ mb: 1 }}>清单获取失败，请重试</Alert>
+      )}
       <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap" sx={{ gap: 1 }}>
-        <TextField2 label="Keychip（留空用 config）" value={keychip} onChange={setKeychip}
-          hint="CLIENT_ID 或完整 Keychip 都认" sx={{ width: 260 }} />
-        <TextField2 label="上报版本（留空用 config）" value={ver} onChange={setVer}
-          hint="默认 MAI_ENCODING = 1.55。1.56 ROM 实测仍发 1.55。" sx={{ width: 220 }} />
+        <TextField2 label="Keychip（留空用 config）" value={keychip}
+          onChange={(value) => { setKeychip(value); invalidateList() }}
+          disabled={busy} hint="CLIENT_ID 或完整 Keychip 都认" sx={{ width: 260 }} />
+        <TextField2 label="上报版本（留空用 config）" value={ver}
+          onChange={(value) => { setVer(value); invalidateList() }}
+          disabled={busy} hint="默认 MAI_ENCODING = 1.55。1.56 ROM 实测仍发 1.55。" sx={{ width: 220 }} />
         <Button variant="contained" startIcon={<SearchIcon />} onClick={list} disabled={busy}>
           查清单
         </Button>
@@ -237,7 +493,7 @@ function DeliverySection({ busy, act, notify }) {
         </Typography>
       )}
 
-      {items && (
+      {items !== null && (
         <>
           <Table size="small" sx={{ mt: 1.5 }}>
             <TableHead>
@@ -245,10 +501,11 @@ function DeliverySection({ busy, act, notify }) {
                 <TableCell padding="checkbox">
                   <Checkbox
                     size="small"
+                    disabled={busy}
                     checked={items.length > 0 && picked.size === items.length}
                     indeterminate={picked.size > 0 && picked.size < items.length}
                     onChange={(e) =>
-                      setPicked(e.target.checked ? new Set(items.map((i) => i.idx)) : new Set())
+                      setPicked(() => e.target.checked ? new Set(items.map((i) => i.idx)) : new Set())
                     }
                   />
                 </TableCell>
@@ -269,11 +526,14 @@ function DeliverySection({ busy, act, notify }) {
                   <TableCell padding="checkbox">
                     <Checkbox
                       size="small"
+                      disabled={busy}
                       checked={picked.has(it.idx)}
                       onChange={(e) => {
-                        const next = new Set(picked)
-                        if (e.target.checked) next.add(it.idx); else next.delete(it.idx)
-                        setPicked(next)
+                        setPicked((prev) => {
+                          const next = new Set(prev)
+                          if (e.target.checked) next.add(it.idx); else next.delete(it.idx)
+                          return next
+                        })
                       }}
                     />
                   </TableCell>
@@ -294,7 +554,7 @@ function DeliverySection({ busy, act, notify }) {
 
           <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mt: 1.5, flexWrap: 'wrap', gap: 1 }}>
             <TextField2 label="输出目录（留空 = Astral/download）" value={outDir} onChange={setOutDir}
-              sx={{ width: 320 }} />
+              disabled={busy} sx={{ width: 320 }} />
             <Button variant="contained" startIcon={<DownloadIcon />} onClick={download} disabled={busy}>
               下载选中（{picked.size}）
             </Button>
@@ -304,30 +564,48 @@ function DeliverySection({ busy, act, notify }) {
 
       {result && (
         <Box sx={{ mt: 2 }}>
-          <Typography variant="caption" color="text.secondary">输出目录：{result.result?.out_dir}</Typography>
-          <Table size="small">
-            <TableHead>
-              <TableRow>
-                <TableCell>#</TableCell><TableCell>文件名</TableCell><TableCell align="right">大小</TableCell><TableCell>状态</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {(result.result?.files || []).map((f) => (
-                <TableRow key={f.idx}>
-                  <TableCell>{f.idx}</TableCell>
-                  <TableCell sx={{ fontFamily: 'monospace', fontSize: 11 }}>{f.name}</TableCell>
-                  <TableCell align="right">{f.size != null ? fmtSize(f.size) : '—'}</TableCell>
-                  <TableCell>
-                    {f.ok ? <Chip size="small" color="success" variant="outlined" label="完成" />
-                      : <Chip size="small" color="error" variant="outlined" label={f.error || '失败'} />}
-                  </TableCell>
+          {failedAt && (
+            <Alert severity="warning" sx={{ mb: 1 }}>最近一次下载请求失败，以下为更早的历史结果</Alert>
+          )}
+          {resultStale && (
+            <>
+              <Alert severity="warning" sx={{ mb: 0.5 }}>参数或勾选已变更，以下为历史下载结果</Alert>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
+                结果时间：{new Date(result.at).toLocaleString()}；文件数：{result.summary.fileCount ?? '未知'}；成功数：{result.summary.successCount ?? '未知'}
+              </Typography>
+            </>
+          )}
+          <Typography variant="caption" color="text.secondary">
+            输出目录：{result.out.result?.out_dir}
+          </Typography>
+          {resultFiles ? (
+            <Table size="small">
+              <TableHead>
+                <TableRow>
+                  <TableCell>#</TableCell><TableCell>文件名</TableCell><TableCell align="right">大小</TableCell><TableCell>状态</TableCell>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHead>
+              <TableBody>
+                {resultFiles.map((f, index) => (
+                  <TableRow key={f?.idx ?? index}>
+                    <TableCell>{f?.idx}</TableCell>
+                    <TableCell sx={{ fontFamily: 'monospace', fontSize: 11 }}>{f?.name}</TableCell>
+                    <TableCell align="right">{f?.size != null ? fmtSize(f.size) : '—'}</TableCell>
+                    <TableCell>
+                      {f?.ok ? <Chip size="small" color="success" variant="outlined" label="完成" />
+                        : <Chip size="small" color="error" variant="outlined" label={f?.error || '失败'} />}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          ) : (
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+              后端未提供文件明细
+            </Typography>
+          )}
         </Box>
       )}
     </Section>
   )
 }
-
