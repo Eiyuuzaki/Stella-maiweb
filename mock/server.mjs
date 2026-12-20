@@ -567,6 +567,17 @@ async function handleRequest(req, res) {
 
       if (pct >= 101 || total === 0) return matrix
 
+      if (pct > 100) {
+        // 100~101 区间：全 CP 只对应 100/101，中间值须含 Perfect（与前端一致性校验同口径）
+        const perfectTotal = Math.min(total, Math.max(1, Math.round(total * (101 - pct))))
+        const allocation = allocate(perfectTotal, body.counts)
+        for (const key of keys) {
+          matrix[key].Perfect = allocation[key]
+          matrix[key].CriticalPerfect = body.counts[key] - allocation[key]
+        }
+        return matrix
+      }
+
       const deficit = Math.max(0, (100 - pct) / 100)
       const missTotal = Math.round(total * deficit * 0.6)
       const greatTotal = Math.round(total * deficit * 0.3)
@@ -609,12 +620,14 @@ async function handleRequest(req, res) {
       ]))
       if (index >= 1) moveOneToPerfect(judgeMatrix, 'tap')
       if (index >= 2) moveOneToPerfect(judgeMatrix, 'hold')
+      const dxOf = (m) => keys.reduce((s, k) => s
+        + m[k].CriticalPerfect * 3 + m[k].Perfect * 2 + m[k].Great * 1, 0)
       return {
         judge_matrix: judgeMatrix,
         achievement_pct: pct,
         achievement_min_pct: Math.max(0, pct - 0.05),
         achievement_max_pct: Math.min(101, pct + 0.05),
-        dx: body.target_dx ?? Math.round(total * 3 * 0.95),
+        dx: dxOf(judgeMatrix),
         dx_min: Math.round(total * 3 * 0.9),
       }
     })
