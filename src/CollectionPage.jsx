@@ -36,30 +36,69 @@ export default function CollectionPage() {
   const [allRows, setAllRows] = React.useState([])
   const [result, setResult] = React.useState(null)
   const [confirm, setConfirm] = React.useState(null)
+  // MF-08：基线未成功读取前，阻断预检和写入。
+  const [baselineReady, setBaselineReady] = React.useState(false)
+  const [baselineError, setBaselineError] = React.useState(false)
+  // SF-25：用序号丢弃过期的基线响应；sessionRef 用于账号一致性校验。
+  const reloadSeqRef = React.useRef(0)
+  const submitSeqRef = React.useRef(0)
+  const sessionRef = React.useRef(session)
+  React.useEffect(() => { sessionRef.current = session }, [session])
   const loggedIn = !!session?.logged_in
 
   async function reload() {
+    const requestUserId = session?.user_id
+    const seq = ++reloadSeqRef.current
+    setBaselineReady(false)
+    setBaselineError(false)
     if (!loggedIn) return
     const out = await act(() => api.snapshot(), { refresh: false })
+    if (seq !== reloadSeqRef.current || requestUserId !== sessionRef.current?.user_id) return
     if (out?.result?.nodes) {
       setItems(ownedItems(out.result.nodes))
       setAllRows(allItems(out.result.nodes))
+      setBaselineReady(true)
+      setBaselineError(false)
+    } else {
+      setBaselineReady(false)
+      setBaselineError(true)
     }
   }
 
-  React.useEffect(() => { reload() }, [loggedIn])
+  // SF-24：账号变化或登出时清空旧账号数据；新账号登录后自动读取新基线。
+  React.useEffect(() => {
+    ++reloadSeqRef.current
+    setItems([])
+    setAllRows([])
+    setResult(null)
+    setConfirm(null)
+    setBaselineReady(false)
+    setBaselineError(false)
+    if (loggedIn) reload()
+  }, [session?.user_id, loggedIn])
 
-  async function submit(send, action = 'grant') {
-    const id = Number(itemId)
+  async function submit(send, binding) {
+    // MF-08 / SF-26：提交入口再次校验登录、账号绑定及基线状态。
+    if (!sessionRef.current?.logged_in || binding?.user_id !== sessionRef.current?.user_id) {
+      notify('error', '登录状态或账号已变化，请重新操作')
+      return
+    }
+    if (!baselineReady) {
+      notify('error', '收藏品基线尚未加载成功，请重试')
+      return
+    }
+    const id = Number(binding.itemId)
+    const submitKind = Number(binding.kind)
     if (!id) return notify('error', '先填写收藏品编号')
+    const requestUserId = binding.user_id
+    const submitSeq = ++submitSeqRef.current
     // isNew 判断要用全量列表（含 stock=0 的伪删除行）——
     // 只看已拥有的会导致伪删除后再发放时误发新增，服务端对重复主键会 500
-    const exists = allRows.some((item) => Number(item.itemKind) === kind && Number(item.itemId) === id)
-    const stock = action === 'remove' ? 0 : 1
+    const exists = allRows.some((item) => Number(item.itemKind) === submitKind && Number(item.itemId) === id)
+    const stock = binding.action === 'remove' ? 0 : 1
     const zeroJudge = { CriticalPerfect: 0, Perfect: 0, Great: 0, Good: 0, Miss: 0 }
     const out = await act(() => api.upsert({
-      // 占位 play 必须全零：组包会为它生成一条曲目明细，
-      // 不显式清零的话 achievement/DX 会走 config 默认值（101%），凭空多出一条假成绩
+      // DEFERRED：待后端确认组包语义（零分明细是否落行、是否覆盖 music_id=1）；占位 play 保持全零，不改变行为。
       play: {
         music_id: 1, music_level: 0,
         achievement: 0, deluxscore: 0,
@@ -68,21 +107,56 @@ export default function CollectionPage() {
         judge_counts: { tap: zeroJudge, hold: zeroJudge, slide: zeroJudge, touch: zeroJudge, break: zeroJudge },
       },
       extra_data: {
-        userItemList: [{ itemKind: kind, itemId: id, stock, isValid: true }],
+        userItemList: [{ itemKind: submitKind, itemId: id, stock, isValid: true }],
         isNewItemList: exists ? '0' : '1',
       },
       confirm: send,
       verify_landing: false,
     }), { successText: send ? '收藏品请求已发送' : '预检完成' })
+    // SF-25：旧账号/旧序号的提交结果不得写入当前屏幕；后续 reload 也由其自身序号及账号守卫保护。
+    if (submitSeq !== submitSeqRef.current || requestUserId !== sessionRef.current?.user_id) return
     if (out) setResult(out)
-    if (send) await reload()
+    if (send && requestUserId === sessionRef.current?.user_id) await reload()
   }
 
   const filtered = items.filter((item) => Number(item.itemKind) === kind)
 
+  function openConfirm(action) {
+    // SF-26：确认弹窗绑定打开时的账号、类别和编号快照。
+    setConfirm({ action, user_id: session?.user_id, kind, itemId })
+  }
+
+  function confirmAction() {
+    const binding = confirm
+    if (!binding) return
+    if (
+      !sessionRef.current?.logged_in
+      || sessionRef.current?.user_id !== binding.user_id
+      || binding.kind !== kind
+      || String(binding.itemId) !== String(itemId)
+    ) {
+      setConfirm(null)
+      notify('error', '确认信息已变化，请重新操作')
+      return
+    }
+    setConfirm(null)
+    submit(true, binding)
+  }
+
   return (
     <Stack spacing={2}>
       {!loggedIn && <Alert severity="info">登录后才能读取和修改收藏品。</Alert>}
+      {loggedIn && !baselineReady && !baselineError && (
+        <Alert severity="info">收藏品基线加载中，加载成功前不能预检或发放。</Alert>
+      )}
+      {baselineError && (
+        <Alert
+          severity="error"
+          action={<Button color="inherit" size="small" onClick={reload}>重试</Button>}
+        >
+          收藏品基线加载失败，请重试后再操作。
+        </Alert>
+      )}
       <Section title="已有收藏品" subtitle={`${filtered.length} 条，不展开全部编号`} right={<StatusChip ok={loggedIn}>{loggedIn ? '已登录' : '未登录'}</StatusChip>}>
         <TextField select size="small" label="类别" value={kind} onChange={(event) => setKind(Number(event.target.value))} sx={{ minWidth: 180 }}>
           {KINDS.map(([value, label]) => <MenuItem key={value} value={value}>{`${label} (${value})`}</MenuItem>)}
@@ -96,19 +170,27 @@ export default function CollectionPage() {
       <Section title="发放或伪删除" subtitle="已有编号写更新，没有的编号写新增。">
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
           <NumField label="收藏品编号" value={itemId} onChange={setItemId} sx={{ maxWidth: 220 }} />
-          <Button variant="outlined" disabled={!loggedIn || busy} onClick={() => submit(false)}>预检</Button>
-          <Button variant="contained" disabled={!loggedIn || busy} onClick={() => setConfirm('grant')}>发放</Button>
-          <Button color="warning" disabled={!loggedIn || busy} onClick={() => setConfirm('remove')}>stock 改为 0</Button>
+          <Button variant="outlined" disabled={!loggedIn || busy || !baselineReady} onClick={() => submit(false, { action: 'grant', user_id: session?.user_id, kind, itemId })}>预检</Button>
+          <Button variant="contained" disabled={!loggedIn || busy || !baselineReady} onClick={() => openConfirm('grant')}>发放</Button>
+          <Button color="warning" disabled={!loggedIn || busy || !baselineReady} onClick={() => openConfirm('remove')}>stock 改为 0</Button>
         </Stack>
         {result && <JsonBox data={result.result} maxHeight={320} />}
       </Section>
       <DangerConfirm
         open={!!confirm}
-        title={confirm === 'remove' ? '确认把 stock 改为 0？' : '确认发放收藏品？'}
-        body={{ main: '此操作会发送真实结算包。', rows: [['类别', kind], ['编号', itemId || '—'], ['stock', confirm === 'remove' ? 0 : 1]] }}
+        title={confirm?.action === 'remove' ? '确认把 stock 改为 0？' : '确认发放收藏品？'}
+        body={{
+          main: '此操作会发送真实结算包。',
+          rows: [
+            ['账号 user_id', confirm?.user_id ?? '—'],
+            ['类别', confirm?.kind ?? '—'],
+            ['编号', confirm?.itemId || '—'],
+            ['stock', confirm?.action === 'remove' ? 0 : 1],
+          ],
+        }}
         busy={busy}
         onCancel={() => setConfirm(null)}
-        onConfirm={() => { const action = confirm; setConfirm(null); submit(true, action) }}
+        onOk={confirmAction}
       />
     </Stack>
   )

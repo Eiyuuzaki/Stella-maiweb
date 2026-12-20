@@ -2,7 +2,7 @@
 // 重点是把 ChargeGuard 的安全闸门状态显式展示出来。
 import React from 'react'
 import {
-  Alert, Box, Button, Chip, Grid, Stack, Typography,
+  Alert, Box, Button, Chip, Stack,
   Table, TableBody, TableCell, TableHead, TableRow,
 } from '@mui/material'
 import ConfirmationNumberIcon from '@mui/icons-material/ConfirmationNumber'
@@ -10,7 +10,7 @@ import RemoveCircleIcon from '@mui/icons-material/RemoveCircle'
 import RefreshIcon from '@mui/icons-material/Refresh'
 import { useApp } from './store.jsx'
 import { api } from './api.js'
-import { Section, JsonBox, NumField, Toggle, DangerConfirm, StatusChip } from './components.jsx'
+import { Section, JsonBox, NumField, DangerConfirm, StatusChip } from './components.jsx'
 import { NeedLogin } from './UpsertPage.jsx'
 
 const TICKETS = [
@@ -24,46 +24,151 @@ const TICKETS = [
 export default function ChargePage() {
   const { session, busy, act, notify } = useApp()
   const [charges, setCharges] = React.useState(null)
+  const [loadState, setLoadState] = React.useState('loading')
   const [guard, setGuard] = React.useState(null)
   const [chargeId, setChargeId] = React.useState(5)
   const [ticketId, setTicketId] = React.useState('')
   const [confirmBuy, setConfirmBuy] = React.useState(false)
   const [confirmUse, setConfirmUse] = React.useState(false)
   const [result, setResult] = React.useState(null)
+  const [buyBinding, setBuyBinding] = React.useState(null)
+  const [useBinding, setUseBinding] = React.useState(null)
+  const requestSeq = React.useRef(0)
+  const currentUserId = React.useRef(session?.logged_in ? session?.user_id : null)
 
   const held = charges?.held || []
+  const readOnly = !session?.logged_in
 
+  // SF-24：账号切换/登出立即清理旧账号页面状态，并为新账号自动刷新。
+  React.useEffect(() => {
+    currentUserId.current = session?.logged_in ? session?.user_id : null
+    const seq = ++requestSeq.current
+    setCharges(null)
+    setGuard(null)
+    setResult(null)
+    setConfirmBuy(false)
+    setConfirmUse(false)
+    setBuyBinding(null)
+    setUseBinding(null)
+    setTicketId('')
+    setLoadState(session?.logged_in ? 'loading' : 'idle')
+    if (session?.logged_in) refresh()
+    return () => {
+      if (requestSeq.current === seq) requestSeq.current += 1
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.user_id, session?.logged_in])
+
+  // SF-25：每次刷新以递增序号标记请求，只有最新且账号仍匹配的响应可落地。
   async function refresh() {
+    const requestUserId = session?.logged_in ? session?.user_id : null
+    if (requestUserId == null) return null
+    const seq = ++requestSeq.current
+    setLoadState('loading')
     const out = await act(() => api.chargeList(), { refresh: false })
+    if (seq !== requestSeq.current || currentUserId.current !== requestUserId) return null
     if (out) {
       setCharges(out.result)
-      setGuard(out.result.guard)
+      setGuard(out.result?.guard || null)
+      setLoadState('ready')
+      return out
     }
+    setCharges(null)
+    setGuard(null)
+    setLoadState('error')
+    return null
   }
 
-  React.useEffect(() => {
-    if (session?.logged_in) refresh()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.logged_in])
+  function loginStillMatches(userId) {
+    return Boolean(session?.logged_in && session?.user_id === userId)
+  }
 
-  async function buy(send) {
+  // SF-26：预检入口也复核登录状态；SF-25：结果仅写回当前账号，随后共用守卫刷新。
+  async function buy(send, binding = null) {
+    if (!session?.logged_in) {
+      notify('error', '请先登录后再操作。')
+      return
+    }
+    const userId = binding?.user_id ?? session?.user_id
+    const targetChargeId = binding?.chargeId ?? Number(chargeId)
+    if (!loginStillMatches(userId)) return
     const out = await act(
-      () => api.chargeBuy({ charge_id: Number(chargeId), confirm: send }),
+      () => api.chargeBuy({ charge_id: Number(targetChargeId), confirm: send }),
       { successText: send ? '已购买' : '预检完成：未发包' },
     )
-    if (out) { setResult(out); await refresh() }
+    if (out && currentUserId.current === userId && loginStillMatches(userId)) setResult(out)
+    // SF-25：账号已变化时不以旧闭包发起 refresh，避免作废新账号在途请求的序号。
+    if (currentUserId.current === userId) await refresh()
   }
 
-  async function use_(send) {
+  // SF-26：预检入口也复核登录状态；确认操作始终使用打开确认时绑定的票券参数。
+  async function use_(send, binding = null) {
+    if (!session?.logged_in) {
+      notify('error', '请先登录后再操作。')
+      return
+    }
+    const userId = binding?.user_id ?? session?.user_id
+    const targetTicketId = binding?.ticketId ?? ticketId
+    const targetChargeId = binding?.chargeId ?? (targetTicketId === '' ? held[0]?.chargeId : Number(targetTicketId))
+    if (!loginStillMatches(userId)) return
     const out = await act(
-      () => api.chargeUse({ ticket_id: ticketId === '' ? null : Number(ticketId), confirm: send }),
+      () => api.chargeUse({ ticket_id: targetTicketId === '' ? null : Number(targetTicketId), confirm: send }),
       { successText: send ? '已消耗' : '预检完成：未发包' },
     )
-    if (out) { setResult(out); await refresh() }
+    if (out && currentUserId.current === userId && loginStillMatches(userId)) setResult(out)
+    // SF-25：账号已变化时不以旧闭包发起 refresh，避免作废新账号在途请求的序号。
+    if (currentUserId.current === userId) await refresh()
   }
 
-  // 未登录 = 只读预览
-  const readOnly = !session?.logged_in
+  function openBuyConfirm() {
+    if (!session?.logged_in) {
+      notify('error', '请先登录后再操作。')
+      return
+    }
+    setBuyBinding({ user_id: session?.user_id, chargeId: Number(chargeId) })
+    setConfirmBuy(true)
+  }
+
+  function openUseConfirm() {
+    if (!session?.logged_in) {
+      notify('error', '请先登录后再操作。')
+      return
+    }
+    const targetChargeId = ticketId === '' ? held[0]?.chargeId : Number(ticketId)
+    setUseBinding({ user_id: session?.user_id, ticketId, chargeId: targetChargeId })
+    setConfirmUse(true)
+  }
+
+  // SF-26：确认时复核登录、账号及当前选择，失配即关闭并提示。
+  async function confirmBuyAction() {
+    const binding = buyBinding
+    setConfirmBuy(false)
+    if (!binding || !session?.logged_in || session?.user_id !== binding.user_id ||
+      Number(chargeId) !== Number(binding.chargeId)) {
+      notify('error', '账号或所选票券已变化，请重新确认。')
+      return
+    }
+    await buy(true, binding)
+  }
+
+  // SF-26：空 ticketId 绑定打开确认时的第一张持有票，确认时重新核对其目标。
+  async function confirmUseAction() {
+    const binding = useBinding
+    setConfirmUse(false)
+    const currentTarget = ticketId === '' ? held[0]?.chargeId : Number(ticketId)
+    if (!binding || !session?.logged_in || session?.user_id !== binding.user_id ||
+      ticketId !== binding.ticketId || Number(currentTarget) !== Number(binding.chargeId)) {
+      notify('error', '账号或所选票券已变化，请重新确认。')
+      return
+    }
+    await use_(true, binding)
+  }
+
+  const purchased = guard?.purchased || []
+  const hasPurchased = purchased.some((id) => Number(id) === Number(chargeId))
+  const age = Number(guard?.last_read_age)
+  const freshReady = Boolean(guard?.has_fresh_read && loadState === 'ready')
+  const gateSeverity = freshReady && held.length === 0 && !hasPurchased ? 'success' : 'warning'
 
   return (
     <Box>
@@ -77,8 +182,10 @@ export default function ChargePage() {
         subtitle="GetUserChargeApi —— 票源只看账号自己的票券表，不看机台本地上架清单"
         right={
           <Stack direction="row" spacing={1}>
-            <StatusChip ok={!held.length}>{held.length ? `持有 ${held.length} 张` : '未持票'}</StatusChip>
-            <Button size="small" startIcon={<RefreshIcon />} onClick={refresh} disabled={busy}>刷新</Button>
+            <StatusChip ok={loadState === 'ready' ? held.length === 0 : loadState === 'error' ? false : undefined}>
+              {loadState === 'idle' ? '未登录' : loadState === 'loading' ? '加载中…' : loadState === 'error' ? '加载失败' : held.length ? `持有 ${held.length} 张` : '未持票'}
+            </StatusChip>
+            <Button size="small" startIcon={<RefreshIcon />} onClick={refresh} disabled={busy || readOnly}>刷新</Button>
           </Stack>
         }
       >
@@ -94,12 +201,26 @@ export default function ChargePage() {
             </TableRow>
           </TableHead>
           <TableBody>
-            {(charges?.list || []).length === 0 && (
+            {loadState === 'idle' && (
+              <TableRow><TableCell colSpan={6} sx={{ color: 'text.secondary' }}>登录后查看票券状态。</TableCell></TableRow>
+            )}
+            {loadState === 'loading' && charges === null && (
+              <TableRow><TableCell colSpan={6} sx={{ color: 'text.secondary' }}>加载中…</TableCell></TableRow>
+            )}
+            {loadState === 'error' && (
+              <TableRow><TableCell colSpan={6}>
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <span>加载失败</span>
+                  <Button size="small" onClick={refresh} disabled={busy || readOnly}>重试</Button>
+                </Stack>
+              </TableCell></TableRow>
+            )}
+            {loadState === 'ready' && (charges?.list || []).length === 0 && (
               <TableRow><TableCell colSpan={6} sx={{ color: 'text.secondary' }}>
                 （空 —— 账号没有任何票券记录）
               </TableCell></TableRow>
             )}
-            {(charges?.list || []).map((c) => (
+            {charges !== null && (charges?.list || []).map((c) => (
               <TableRow key={c.chargeId} selected={Number(c.stock) > 0}>
                 <TableCell sx={{ fontFamily: 'monospace' }}>{c.chargeId}</TableCell>
                 <TableCell>{TICKETS.find((t) => t.id === c.chargeId)?.name || '—'}</TableCell>
@@ -117,12 +238,18 @@ export default function ChargePage() {
         </Table>
 
         {guard && (
-          <Alert severity={guard.has_fresh_read ? 'success' : 'warning'} sx={{ mt: 1.5 }}>
-            ChargeGuard：{guard.has_fresh_read
-              ? `已登记「刚查过票券」（${guard.last_read_age != null ? guard.last_read_age.toFixed(0) : 0} 秒前，新鲜度窗口 ${guard.fresh_sec} 秒）—— 允许购买`
-              : '尚未查询过票券 —— 此时购买会被 ChargelogGuardError 拒绝（未发包）。点「刷新」即可登记。'}
-            {guard.purchased?.length > 0 && (
-              <> · 本进程已买过：{guard.purchased.join(', ')}（同账号同进程只允许买一次）</>
+          <Alert severity={gateSeverity} sx={{ mt: 1.5 }}>
+            ChargeGuard：{loadState !== 'ready'
+              ? '票券状态未知，暂不能判断购买闸门。'
+              : !guard.has_fresh_read
+                ? '尚未查询过票券 —— 此时购买会被 ChargelogGuardError 拒绝（未发包）。点「刷新」即可登记。'
+                : held.length > 0
+                  ? '账号当前已持有功能票，闸门不允许购买。'
+                  : hasPurchased
+                    ? '本进程已购买当前 chargeId，闸门不允许再次购买。'
+                    : `已登记「刚查过票券」（${Number.isFinite(age) ? age.toFixed(0) : '—'} 秒前，新鲜度窗口 ${guard.fresh_sec} 秒）—— 允许购买`}
+            {purchased.length > 0 && (
+              <> · 本进程已买过：{purchased.join(', ')}（同账号同进程只允许买一次）</>
             )}
           </Alert>
         )}
@@ -156,8 +283,8 @@ export default function ChargePage() {
             onClick={() => buy(false)}>
             预检（不发包）
           </Button>
-          <Button variant="contained" color="error" startIcon={<ConfirmationNumberIcon />} disabled={busy || readOnly}
-            onClick={() => setConfirmBuy(true)}>
+          <Button variant="contained" color="error" startIcon={<ConfirmationNumberIcon />} disabled={busy || readOnly || loadState !== 'ready'}
+            onClick={openBuyConfirm}>
             真实购买
           </Button>
         </Stack>
@@ -174,7 +301,16 @@ export default function ChargePage() {
           服务端就认为这张票被这一局用掉了。playCredit = 投币数(1) + creditNum。
         </Alert>
 
-        {held.length === 0 ? (
+        {loadState === 'idle' ? (
+          <Alert severity="info">登录后才能查看和消耗功能票。</Alert>
+        ) : loadState === 'loading' && charges === null ? (
+          <Alert severity="info">功能票加载中…</Alert>
+        ) : loadState === 'error' ? (
+          <Alert severity="warning">
+            加载失败，暂不能判断是否有可消耗的功能票。
+            <Button size="small" onClick={refresh} disabled={busy || readOnly}>重试</Button>
+          </Alert>
+        ) : held.length === 0 ? (
           <Alert severity="warning">账号当前没有持有任何功能票，没有可消耗的东西。想买票请用上面「购买功能票」。</Alert>
         ) : (
           <>
@@ -202,8 +338,8 @@ export default function ChargePage() {
                 onClick={() => use_(false)}>
                 预检（不发包）
               </Button>
-              <Button variant="contained" color="error" startIcon={<RemoveCircleIcon />} disabled={busy || readOnly}
-                onClick={() => setConfirmUse(true)}>
+              <Button variant="contained" color="error" startIcon={<RemoveCircleIcon />} disabled={busy || readOnly || loadState !== 'ready'}
+                onClick={openUseConfirm}>
                 真实消耗
               </Button>
             </Stack>
@@ -217,39 +353,41 @@ export default function ChargePage() {
         </Section>
       )}
 
+      {/* SF-26：买票确认使用快照绑定；SF-25：确认回调执行后 refresh 仍走同一守卫。 */}
       <DangerConfirm
         open={confirmBuy}
         title="确认真实购买功能票？"
         body={{
           main: '即将购买一张功能票：',
           rows: [
-            ['chargeId', chargeId],
-            ['票种', TICKETS.find((t) => t.id === Number(chargeId))?.name || '—'],
-            ['user_id', session?.user_id ?? '—'],
+            ['chargeId', buyBinding?.chargeId ?? chargeId],
+            ['票种', TICKETS.find((t) => t.id === Number(buyBinding?.chargeId ?? chargeId))?.name || '—'],
+            ['user_id', buyBinding?.user_id ?? session?.user_id ?? '—'],
           ],
           detail: '会写入一条购买记录。真机是「买完立刻被这一局用掉」，账号已持票时服务端视为重复购买，有封号风险。',
         }}
         confirmWord="确认购买"
         busy={busy}
         onCancel={() => setConfirmBuy(false)}
-        onOk={async () => { setConfirmBuy(false); await buy(true) }}
+        onOk={confirmBuyAction}
       />
 
+      {/* SF-26：用票确认绑定 user_id、ticketId 与目标 chargeId。 */}
       <DangerConfirm
         open={confirmUse}
         title="确认真实消耗功能票？"
         body={{
           main: '即将消耗一张功能票（相当于用这张票打了一局）：',
           rows: [
-            ['chargeId', ticketId === '' ? '（第一张持有的）' : ticketId],
-            ['user_id', session?.user_id ?? '—'],
+            ['chargeId', useBinding?.chargeId ?? (ticketId === '' ? '（第一张持有的）' : ticketId)],
+            ['user_id', useBinding?.user_id ?? session?.user_id ?? '—'],
           ],
           detail: '消耗方式是把 userChargeList 里该票的 stock 减 1，同时 playlog 带上 useTicketId —— 服务端即认为这张票被本局用掉。',
         }}
         confirmWord="确认消耗"
         busy={busy}
         onCancel={() => setConfirmUse(false)}
-        onOk={async () => { setConfirmUse(false); await use_(true) }}
+        onOk={confirmUseAction}
       />
     </Box>
   )
