@@ -116,7 +116,7 @@ function anomalyReason(row) {
   }
   if (pct >= 101 && combo !== 4) return `达成率 101% 但徽章不是 AP+`
   if (combo === 4 && pct < 101) return `徽章为 AP+ 但达成率不足 101%`
-  if (combo === 3 && pct < 100) return `徽章为 AP 但达成率不足 100%`
+  if (combo === 3 && pct < 99) return `徽章为 AP 但达成率不足 99%`
   return null
 }
 
@@ -144,6 +144,8 @@ function planRow(chart, { target, dx, combo, sync, zero }) {
   const theory = chart.total * 3
   let d = zero ? 0 : Math.min(theory, Math.max(0, Math.trunc(Number(dx) || 0)))
   if (!zero && t >= 101) d = theory
+  // (100,101) 全 CP 被共享校验拦截（全 CP 只接受 100/101 精确值）：留 1 个 Perfect 的 DX 余量
+  if (!zero && t > 100 && t < 101 && theory > 0 && d >= theory) d = theory - 1
   const comboStatus = effectiveComboStatus(t, combo, zero)
   const syncStatus = zero ? 0 : Math.min(5, Math.max(0, Math.trunc(Number(sync) || 0)))
   const judges = zero ? zeroJudges(chart.notes, chart.type) : judgesForDx(chart.notes, d, chart.type)
@@ -517,13 +519,15 @@ export default function VersionPresetPage() {
         await safeBatchProgress({ running: false, done: 0, total: 0, message: `上传失败：${err.message || '未知错误'}` })
       }
     } finally {
-      if (!cancelledRef.current) {
+      if (!cancelledRef.current && uploadedAny) {
         // 先在会话仍活动时重拉快照（释放后会话已结束，再拉只会误报失败）；释放后登出 effect 会清快照
-        if (uploadedAny) await loadSnapshot(session?.user_id).catch(() => {})
-        // logout(true) 已尝试但未完成续关时也要尽力释放，避免会话悬在续关态
-        if (continued || logoutAttempted) {
-          try { await api.logout(false) } catch { /* 已释放或失败则忽略 */ }
-        }
+        await loadSnapshot(session?.user_id).catch(() => {})
+      }
+      // 会话释放不受卸载取消影响：logout(true) 已尝试但未完成续关时也要尽力释放，避免会话悬在续关态
+      if (continued || logoutAttempted) {
+        try { await api.logout(false) } catch { /* 已释放或失败则忽略 */ }
+      }
+      if (!cancelledRef.current) {
         await refreshStatus().catch(() => {})
         setRunning(false)
       }
@@ -720,12 +724,15 @@ export default function VersionPresetPage() {
         await safeBatchProgress({ running: false, done: 0, total: 0, message: `队列中断：${err.message || '未知错误'}` })
       }
     } finally {
-      if (!cancelledRef.current) {
+      if (!cancelledRef.current && roundState.uploadedAny) {
         // 先在会话仍活动时重拉快照，再按续关标志决定是否释放
-        if (roundState.uploadedAny) await loadSnapshot(session?.user_id).catch(() => {})
-        if (roundState.continued || roundState.logoutAttempted) {
-          try { await api.logout(false) } catch { /* 忽略 */ }
-        }
+        await loadSnapshot(session?.user_id).catch(() => {})
+      }
+      // 会话释放不受卸载取消影响，避免切页后服务端会话悬在续关态
+      if (roundState.continued || roundState.logoutAttempted) {
+        try { await api.logout(false) } catch { /* 忽略 */ }
+      }
+      if (!cancelledRef.current) {
         await refreshStatus().catch(() => {})
         setQueueRunning(false)
       }
