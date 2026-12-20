@@ -1,7 +1,7 @@
 // 版本预设。每个版本一张带 logo 的卡片；支持把多组配置排成长队列依次上传。
 import React from 'react'
-import { Alert, Box, Button, LinearProgress, Stack, Typography } from '@mui/material'
-import { NumField, Section } from './components.jsx'
+import { Alert, Box, Button, LinearProgress, Stack, Tooltip, Typography } from '@mui/material'
+import { NumField, Section, NeedLogin } from './components.jsx'
 import { api } from './api.js'
 import { useApp } from './store.jsx'
 import { CHART_LEVELS, VERSIONS, chartsForVersion, versionLogo } from './versionCharts.js'
@@ -68,6 +68,26 @@ function randomAchievement(min, max) {
   const low = Math.round(Math.min(min, max) * 10000)
   const high = Math.round(Math.max(min, max) * 10000)
   return (low + Math.floor(Math.random() * (high - low + 1))) / 10000
+}
+
+// ★ 分批：服务端会拒绝「恰好 2 首」的包（实测；ToolsPage 的 per_packet 只允许 1/3/4），
+//   而行一局最多 4 首。所以末尾剩 2 首时并进前一包再二等分（4+2 → 3+3）。
+function splitBatches(items, size = 4) {
+  const n = items.length
+  if (!n) return []
+  if (n === 1) return [items.slice()]
+  if (n === 2) return [[items[0]], [items[1]]]        // 2 首包必被拒 → 拆成 1 + 1
+  const out = []
+  for (let i = 0; i < n; i += size) out.push(items.slice(i, i + size))
+  if (out.length >= 2 && out[out.length - 1].length === 2) {
+    // ★ 顺序敏感：先弹尾巴、再弹前一包，合并时前一包在前（写反会把尾巴接前面）
+    const tail = out.pop()                            // 最后一包 2 首
+    const prev = out.pop()                            // 前一包 4 首
+    const merged = prev.concat(tail)                  // 4 + 2 = 6，顺序不变
+    const half = Math.ceil(merged.length / 2)         // 3
+    out.push(merged.slice(0, half), merged.slice(half))
+  }
+  return out
 }
 
 // 异常成绩判定：达成率和评级/徽章互相矛盾 = 大概率是批量发送时漏传字段造成的
@@ -208,11 +228,12 @@ export default function VersionPresetPage() {
     setRunTotal(uploads.length)
     let previous = []
     try {
-      for (let index = 0; index < uploads.length; index += 4) {
-        const batch = uploads.slice(index, index + 4)
-        const message = `正在上传 ${index + 1}–${index + batch.length} / ${uploads.length}`
+      // ★ 用 splitBatches 重排，保证每一包都是 1/3/4 首（不会出现被拒的 2 首包）
+      let doneOffset = 0
+      for (const batch of splitBatches(uploads)) {
+        const message = `正在上传 ${doneOffset + 1}–${doneOffset + batch.length} / ${uploads.length}`
         setProgress(message)
-        await api.updateBatchProgress({ running: true, done: index, total: uploads.length, message })
+        await api.updateBatchProgress({ running: true, done: doneOffset, total: uploads.length, message })
         await api.upsert({
           plays: batch.map((chart, offset) => ({
             music_id: chart.musicId,
@@ -250,7 +271,8 @@ export default function VersionPresetPage() {
         await new Promise((resolve) => setTimeout(resolve, 3000))
         await api.continueLogin()
         await refreshStatus()
-        setDoneCount(index + batch.length)
+        doneOffset += batch.length
+        setDoneCount(doneOffset)
       }
       // 最后一局的延迟回查：在续关后的新会话里查（Get 需要活动会话）
       if (previous.length) { try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ } }
@@ -272,16 +294,25 @@ export default function VersionPresetPage() {
     }
   }
 
-  // 队列：跑一个任务（一批 4 首的分批循环），返回供下一任务回查的 previous
+  // 队列：跑一个任务（分批循环，末尾不会出现 2 首包），返回供下一任务回查的 previous
   async function runTask(task, qi, previous, uploadedKeys) {
+    // ★ 危险模式必须跟着任务走：队列里存的是「加入时的意图」。
+    //   读当前 UI 开关的话，用户中途把归零／覆盖关掉就会让这个任务的
+    //   行为和加队列时看到的完全相反。
+    const taskZero = task.zeroOut === undefined ? zeroOut : !!task.zeroOut
+    const taskOver = task.overwrite === undefined ? overwrite : !!task.overwrite
+    const taskAnomaly = task.onlyAnomaly === undefined ? onlyAnomaly : !!task.onlyAnomaly
+
     const charts = chartsForVersion(task.versionId, { type: task.type, levels: [task.level] })
     const uploads = []
     for (const chart of charts) {
-      const target = zeroOut ? 0 : randomAchievement(Number(task.minAchievement) || 0, Number(task.maxAchievement) || 0)
       const key = `${chart.musicId}:${chart.level}`
+      // 只清异常模式：正常成绩一律跳过（保护自己打过的）
+      if (taskAnomaly && !anomalyReason(existingRows.get(key))) continue
+      const target = taskZero ? 0 : randomAchievement(Number(task.minAchievement) || 0, Number(task.maxAchievement) || 0)
       const stored = uploadedKeys.has(key) ? Infinity : existing.get(key)
-      if (zeroOut || overwrite || stored == null || stored < Math.round(target * 10000)) {
-        uploads.push({ ...chart, target, dx: zeroOut ? 0 : randomDxForStar(task.stars, chart.total) })
+      if (taskZero || taskOver || stored == null || stored < Math.round(target * 10000)) {
+        uploads.push({ ...chart, target, dx: taskZero ? 0 : randomDxForStar(task.stars, chart.total) })
       }
     }
     setDoneCount(0)
@@ -290,11 +321,11 @@ export default function VersionPresetPage() {
       setProgress(`队列 ${qi + 1} · ${task.versionTitle}：全部跳过，无需上传`)
       return previous
     }
-    for (let index = 0; index < uploads.length; index += 4) {
-      const batch = uploads.slice(index, index + 4)
-      const message = `队列 ${qi + 1} · ${task.versionTitle} · 上传 ${index + 1}–${index + batch.length} / ${uploads.length}`
+    let doneOffset = 0
+    for (const batch of splitBatches(uploads)) {
+      const message = `队列 ${qi + 1} · ${task.versionTitle} · 上传 ${doneOffset + 1}–${doneOffset + batch.length} / ${uploads.length}`
       setProgress(message)
-      await api.updateBatchProgress({ running: true, done: index, total: uploads.length, message })
+      await api.updateBatchProgress({ running: true, done: doneOffset, total: uploads.length, message })
       await api.upsert({
         plays: batch.map((chart, offset) => ({
           music_id: chart.musicId,
@@ -306,19 +337,22 @@ export default function VersionPresetPage() {
           sync_status: task.sync,
           deluxscore: chart.dx,
           total_combo: chart.total,
-          max_combo: zeroOut ? 0 : chart.total,
+          max_combo: taskZero ? 0 : chart.total,
           max_sync: chart.total,
           total_sync: chart.total,
           track_no: offset + 1,
-          judge_counts: zeroOut
+          judge_counts: taskZero
             ? zeroJudges(chart.notes, chart.type)
             : judgesForDx(chart.notes, chart.dx, chart.type),
         })),
         confirm: true,
         verify_landing: false,
-        overwrite_scores: overwrite || zeroOut,
+        overwrite_scores: taskOver || taskZero,
       })
-      if (previous.length) await api.verifyPlays(previous)
+      // 回查是尽力而为：失败不该中断整条队列
+      if (previous.length) {
+        try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ }
+      }
       previous = batch.map((chart) => ({
         music_id: chart.musicId,
         music_level: chart.level,
@@ -330,7 +364,8 @@ export default function VersionPresetPage() {
       await new Promise((resolve) => setTimeout(resolve, 3000))
       await api.continueLogin()
       await refreshStatus()
-      setDoneCount(index + batch.length)
+      doneOffset += batch.length
+      setDoneCount(doneOffset)
     }
     // 最后一批的延迟回查在续关后的新会话里进行（Get 需要活动会话）
     if (previous.length) { try { await api.verifyPlays(previous, session?.user_id) } catch { /* 忽略 */ } }
@@ -352,7 +387,11 @@ export default function VersionPresetPage() {
       stars,
       combo,
       sync,
-      estBatches: Math.ceil(uploadCount / 4),
+      // ★ 危险模式随任务落盘：运行时不再读当前 UI 开关
+      zeroOut,
+      overwrite,
+      onlyAnomaly,
+      estBatches: splitBatches(uploads).length,
       status: 'pending',
     }])
   }
@@ -366,7 +405,6 @@ export default function VersionPresetPage() {
     setPreviewError('')
     const uploadedKeys = new Set()
     let previous = []
-    let completedAll = false
     try {
       for (let qi = 0; qi < tasks.length; qi++) {
         const task = tasks[qi]
@@ -377,7 +415,6 @@ export default function VersionPresetPage() {
           pushNotify(`Stella 任务 ${qi + 1}/${tasks.length} 完成`, `${task.versionTitle} · ${task.typeLabel} · ${task.levelLabel}`)
         }
       }
-      completedAll = true
       setProgress(`队列完成：${tasks.length} 个任务`)
       pushNotify('Stella 队列完成', `${tasks.length} 个任务全部上传完毕`)
       await api.updateBatchProgress({ running: false, done: 1, total: 1, message: `队列完成（${tasks.length} 个任务）` })
@@ -395,6 +432,10 @@ export default function VersionPresetPage() {
 
   return (
     <Stack spacing={2}>
+      <NeedLogin
+        title="版本预设"
+        desc="按版本、谱面类型和难度整批上传（或归零）。未登录也能配置和预览；登录后才会对照账号已有成绩、自动跳过已更好的谱面。"
+      />
       <Section
         title="版本预设"
         subtitle="配置一组后加入队列，可排队多个版本依次上传。曲目已经固定在前端里。"
@@ -429,44 +470,41 @@ export default function VersionPresetPage() {
               <Choice key={star} label={`${star} 星`} selected={stars === star} onClick={() => setStars(star)} />
             ))}
           </Stack>
+          {/* ★ 说明进 tooltip：胶囊 + 状态色已表达开关本身，静态解释不再占一行 */}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice label="覆盖模式" selected={overwrite} onClick={() => setOverwrite(!overwrite)} />
-            <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
-              忽略已有成绩，全部重传（修复评级/徽章等元数据时用）
-            </Typography>
-          </Stack>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice label="归零（伪清除）" selected={zeroOut} onClick={() => { setZeroOut(!zeroOut); if (!zeroOut) setOverwrite(true) }} />
-            <Typography sx={{ fontSize: 13, color: zeroOut ? 'error.main' : 'text.secondary' }}>
-              {zeroOut
-                ? '⚠️ 全部谱面将以 0 分覆盖：记录仍在、游戏里显示 0.0000% D，不可撤销'
-                : '把本难度的所有成绩清零（伪删除，记录不会消失）'}
-            </Typography>
-          </Stack>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice
-              label={`只清异常成绩${anomalyCount ? `（${anomalyCount}）` : ''}`}
-              selected={onlyAnomaly}
-              onClick={() => { setOnlyAnomaly(!onlyAnomaly); if (!onlyAnomaly) setZeroOut(true) }}
-            />
-            <Typography sx={{ fontSize: 13, color: anomalyCount ? 'warning.main' : 'text.secondary' }}>
-              {anomalyCount === 0
-                ? (session?.logged_in ? '本难度没有检测到异常成绩' : '登录后扫描本难度的异常成绩')
-                : `检测到 ${anomalyCount} 首异常：只归零这些，你自己打过的正常成绩不动`}
-            </Typography>
-          </Stack>
-          <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
-            <Choice label="完成系统推送" selected={pushOn} onClick={() => setPush(!pushOn)} />
-            <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
-              任务完成/中断时弹 Windows 系统通知（切到别的窗口才弹，不打扰）
-            </Typography>
+            <Tooltip title="忽略已有成绩全部重传 —— 修复评级/徽章等元数据时用">
+              <Choice label="覆盖模式" selected={overwrite} onClick={() => setOverwrite(!overwrite)} />
+            </Tooltip>
+            <Tooltip title="整难度以 0 分覆盖：记录仍在、游戏里显示 0.0000% D，不可撤销">
+              <Choice label="归零（伪清除）" selected={zeroOut} onClick={() => { setZeroOut(!zeroOut); if (!zeroOut) setOverwrite(true) }} />
+            </Tooltip>
+            {zeroOut && (
+              <Typography sx={{ fontSize: 13, color: 'error.main' }}>
+                ⚠️ 不可撤销：全部谱面将以 0 分覆盖（游戏里显示 0.0000% D）
+              </Typography>
+            )}
+            <Tooltip title="只归零「评级与达成率矛盾」的谱面，自己打过的正常成绩不动">
+              <Choice
+                label={`只清异常成绩${anomalyCount ? `（${anomalyCount}）` : ''}`}
+                selected={onlyAnomaly}
+                onClick={() => { setOnlyAnomaly(!onlyAnomaly); if (!onlyAnomaly) setZeroOut(true) }}
+              />
+            </Tooltip>
+            {onlyAnomaly && anomalyCount === 0 && (
+              <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
+                {session?.logged_in ? '本难度没有异常成绩' : '登录后扫描异常'}
+              </Typography>
+            )}
+            <Tooltip title="任务完成/中断时弹系统通知（切到别的窗口才弹）">
+              <Choice label="完成系统推送" selected={pushOn} onClick={() => setPush(!pushOn)} />
+            </Tooltip>
           </Stack>
           {anomalyCount > 0 && (
             <Alert severity="warning" sx={{ py: 0.5 }}>
               <Typography sx={{ fontSize: 13 }}>
                 {preview.filter((r) => r.anomaly).slice(0, 5).map((r) => (
                   <span key={`${r.musicId}:${r.level}`}>
-                    {`#${r.musicId} ${r.title}：${r.anomaly}　`}
+                    {`#${r.musicId} ${r.title}：${r.anomaly} `}
                   </span>
                 ))}
                 {anomalyCount > 5 && `…另有 ${anomalyCount - 5} 首`}
@@ -474,7 +512,7 @@ export default function VersionPresetPage() {
             </Alert>
           )}
           <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>
-            {`${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 将上传 ${uploadCount} 张 · 跳过 ${preview.length - uploadCount} 张 · 分 ${Math.ceil(uploadCount / 4)} 局`}
+            {`${selected?.title || ''} · ${TYPES.find((item) => item.id === type)?.label} · ${levelLabel} · 将上传 ${uploadCount} 张 · 跳过 ${preview.length - uploadCount} 张 · 分 ${splitBatches(uploads).length} 局`}
           </Typography>
           <Stack direction="row" spacing={1.5} useFlexGap flexWrap="wrap">
             <Button variant="contained" disabled={!session?.logged_in || !uploadCount || running || queueRunning} onClick={startUpload}>
@@ -513,7 +551,10 @@ export default function VersionPresetPage() {
                     {`${index + 1}. ${task.versionTitle} · ${task.typeLabel} · ${task.levelLabel} · ★${task.stars}`}
                   </Typography>
                   <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>
-                    {`${task.minAchievement}–${task.maxAchievement}% · 约 ${task.estBatches} 局`}
+                    {`${task.minAchievement}–${task.maxAchievement}% · 约 ${task.estBatches} 局`
+                      + (task.zeroOut ? ' · 归零' : '')
+                      + (task.overwrite ? ' · 覆盖' : '')
+                      + (task.onlyAnomaly ? ' · 只清异常' : '')}
                   </Typography>
                 </Box>
                 <Typography sx={{ fontSize: 13, color: STATUS_COLOR[task.status] || 'text.secondary', whiteSpace: 'nowrap' }}>

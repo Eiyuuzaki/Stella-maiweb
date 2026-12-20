@@ -12,10 +12,14 @@ export const CHART_LEVELS = [
   { id: 4, label: 'Re:Master' },
 ]
 
-const LOGOS = import.meta.glob('./assets/version-logos/*.png', { eager: true, import: 'default' })
-
+// ★ logo 用 Vite 的 new URL 静态资源引用：不进 JS 包（旧的 eager glob 会把
+//   25 张 PNG 全部内联进入口 chunk），API 保持同步返回地址，调用方零改动。
 export function versionLogo(versionId) {
-  return LOGOS[`./assets/version-logos/${versionId}.png`] || ''
+  try {
+    return new URL(`./assets/version-logos/${Number(versionId)}.png`, import.meta.url).href
+  } catch {
+    return ''
+  }
 }
 
 export function chartsForVersion(versionId, { type = 'all', levels = [0, 1, 2, 3, 4] } = {}) {

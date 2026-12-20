@@ -8,7 +8,7 @@ import RefreshIcon from '@mui/icons-material/Refresh'
 import { useApp } from './store.jsx'
 import { api, fmtSize, fmtTime } from './api.js'
 import { Section, StatusChip } from './components.jsx'
-import { NeedLogin } from './UpsertPage.jsx'
+import { NeedLogin } from './components.jsx'
 
 const NODE_NAMES = {
   userData: '用户基础数据',
@@ -33,10 +33,9 @@ const NODE_NAMES = {
 }
 
 export default function SnapshotPage() {
-  const { session, act, logColors: lc } = useApp()
+  const { session, act } = useApp()
   const [saved, setSaved] = React.useState(null)
   const [current, setCurrent] = React.useState(null)
-  const [tab, setTab] = React.useState(0)
   const [node, setNode] = React.useState('userData')
 
   async function refreshSaved() {
@@ -49,19 +48,24 @@ export default function SnapshotPage() {
     if (out) setCurrent(out.result)
   }
 
+  // ★ 挂载时拉一次存档列表；refreshSaved 是渲染期重建的闭包，刻意不入依赖
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   React.useEffect(() => { refreshSaved() }, [])
 
   // 未登录 = 只读预览：本地存档列表可以看，当前会话快照需要登录
   const readOnly = !session?.logged_in
 
-  const data = tab === 0 ? current : null
-
   return (
     <Box>
+      <NeedLogin
+        title="数据快照"
+        desc="查看账号在服务器上的完整基线数据 —— 19 个节点（角色、地图、Rating、道具、曲目成绩、票券、KaleidxScope 门…）。登录时抓取的快照会存到 Astral/data/<userId>.json，供上传成绩作差分基线；下方是已存档的数据，未登录也能浏览。"
+      />
+
       {!readOnly && (
         <Section
           title="当前会话快照"
-          subtitle="登录时抓取的 19 个节点基线数据（上传成绩 / 解锁 / 用票的差分前提）"
+          subtitle="上传 / 解锁 / 用票的差分基线"
           right={
             <Stack direction="row" spacing={1}>
               <StatusChip ok={!!current}>{current ? '已就绪' : '未抓取'}</StatusChip>
@@ -94,15 +98,9 @@ export default function SnapshotPage() {
         )}
       </Section>
       )}
-
-      <NeedLogin
-        title="数据快照"
-        desc="查看账号在服务器上的完整基线数据 —— 19 个节点（角色、地图、Rating、道具、曲目成绩、票券、KaleidxScope 门…）。登录时抓取的快照会存到 Astral/data/<userId>.json，供上传成绩作差分基线；下方是已存档的数据，未登录也能浏览。"
-      />
-
       <Section
         title="本地存档"
-        subtitle="Astral/data/<userId>.json —— GetNeedUserData 抓完会自动落盘（覆盖式）"
+        subtitle="GetNeedUserData 自动落盘"
       >
         {!saved?.length ? (
           <Alert severity="info">data/ 目录下还没有任何存档。</Alert>
@@ -129,7 +127,7 @@ export default function SnapshotPage() {
                       label="查看"
                       onClick={async () => {
                         const out = await act(() => api.savedSnapshot(s.user_id), { refresh: false })
-                        if (out) { setCurrent(out.result); setTab(0) }
+                        if (out) setCurrent(out.result)
                       }}
                     />
                   </TableCell>
@@ -146,7 +144,7 @@ export default function SnapshotPage() {
 function NodeSummary({ summary, active, onPick }) {
   const entries = Object.entries(summary || {}).sort((a, b) => b[1] - a[1])
   return (
-    <Stack direction="row" spacing={0.75} flexWrap="wrap" sx={{ gap: 0.75 }}>
+    <Stack useFlexGap direction="row" spacing={0.75} flexWrap="wrap" sx={{ gap: 0.75 }}>
       {entries.map(([k, v]) => (
         <Chip
           key={k}
@@ -172,16 +170,16 @@ function NodeView({ value }) {
     : null
   if (value == null) return <Alert severity="warning">该节点没有数据。</Alert>
   if (rows) {
-    value = rows
-    const pages = Math.max(1, Math.ceil(value.length / per))
-    const slice = value.slice(page * per, page * per + per)
+    // ★ 不改写参数（react-hooks/immutability）：列表分支直接用 rows，标量分支用 value
+    const pages = Math.max(1, Math.ceil(rows.length / per))
+    const slice = rows.slice(page * per, page * per + per)
     return (
       <Box>
         <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
-          <Chip size="small" variant="outlined" label={`${value.length} 条`} />
+          <Chip size="small" variant="outlined" label={`${rows.length} 条`} />
           <Tabs value={page} onChange={(_, v) => setPage(v)} sx={{ minHeight: 28 }}>
             {Array.from({ length: Math.min(pages, 12) }, (_, i) => (
-              <Tab key={i} sx={{ minHeight: 28, py: 0 }} label={`${i * per + 1}-${Math.min(value.length, (i + 1) * per)}`} />
+              <Tab key={i} sx={{ minHeight: 28, py: 0 }} label={`${i * per + 1}-${Math.min(rows.length, (i + 1) * per)}`} />
             ))}
           </Tabs>
         </Stack>

@@ -10,20 +10,24 @@
     "dev": "python scripts/subset-ui-font.py && python scripts/subset-about-font.py && python scripts/write-ui-font-css.py && vite",
     "build": "python scripts/subset-ui-font.py && python scripts/subset-about-font.py && python scripts/write-ui-font-css.py && vite build",
     "preview": "vite preview",
-    "mock": "node mock/server.mjs"
+    "mock": "node mock/server.mjs",
+    "lint": "eslint src"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.0",
     "@mui/icons-material": "^6.4.8",
     "@mui/material": "^6.4.8",
-    "@mui/x-data-grid": "^7.26.0",
     "jsqr": "^1.4.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "eslint": "^10.15.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.14.0",
     "jsdom": "^29.1.1",
     "vite": "^5.4.11"
   }

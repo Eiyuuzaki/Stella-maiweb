@@ -198,7 +198,8 @@ export function makeTheme(mode) {
       text: { primary: r.onSurface, secondary: r.onSurfaceVariant },
       action: {
         hover: dark ? 'rgba(230,224,233,0.08)' : 'rgba(29,27,32,0.08)',
-        selected: dark ? 'rgba(255,177,200,0.16)' : 'rgba(161,65,102,0.12)',
+        // ★ 选中态与 ListItemButton / TableRow 同源的主蓝（旧值是粉主题残留）
+        selected: dark ? 'rgba(158,202,255,0.16)' : 'rgba(0,97,164,0.12)',
         disabledBackground: dark ? 'rgba(230,224,233,0.12)' : 'rgba(29,27,32,0.12)',
       },
       divider: r.outlineVariant,

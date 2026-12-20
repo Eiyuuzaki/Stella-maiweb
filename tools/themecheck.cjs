@@ -1,84 +1,66 @@
-// 用 MUI 的 CJS 入口验证 makeTheme() 能实例化 + 关键值正确。
-// （ESM 目录导入在 Node 下不可用，CJS 入口可以。）
+// 用真实源码做主题冒烟：直接执行 src/theme.js（Node CJS 入口加载 @mui/material/styles），
+// 不再手抄一份色板 —— 手抄副本必然漂移（历史上已经少了 n92/n94/n96 三个色阶）。
+//
+// 做法：读 theme.js 文本 → 把唯一的 ESM import 换成 CJS require → new Function 执行
+// → 断言 makeTheme(两套模式) 能实例化且关键值正确，logColors 结构完整。
+const fs = require('node:fs')
 const path = require('node:path')
-const { createTheme } = require(path.join(process.cwd(), 'node_modules/@mui/material/styles'))
 
-// 从 src/theme.js 抽出的色板（避免 ESM 导入问题，用 fs 读 + 正则取不到运行时值，
-// 所以这里手写一份等价的来验证结构；真正的值由浏览器端 theme.js 提供）。
-const SHAPE = { none: 0, xs: 4, sm: 8, md: 12, lg: 16, xl: 28, full: 9999 }
-const BLUE = { p10: '#001d35', p20: '#003258', p30: '#00497d', p40: '#0061a4', p80: '#9ecaff', p90: '#d1e4ff', p100: '#ffffff' }
-const SECONDARY = { s10: '#131c2b', s20: '#293042', s30: '#3f4759', s40: '#565f71', s80: '#bdc7dc', s90: '#dae2f9' }
-const TERTIARY = { t10: '#001d33', t20: '#003352', t30: '#004a75', t40: '#00639b', t80: '#9ecbff', t90: '#cfe5ff' }
-const ERROR = { e10: '#410002', e20: '#690005', e30: '#93000a', e40: '#ba1a1a', e80: '#ffb4ab', e90: '#ffdad6' }
-const N = { n0:'#000000',n4:'#0a0c10',n6:'#0f1216',n10:'#1a1c1e',n12:'#1e2022',n17:'#2a2c2e',n22:'#353739',n24:'#393c3e',n87:'#dcdfe3',n90:'#e2e2e5',n98:'#faf9fd',n100:'#ffffff' }
-const NV = { nv30:'#43474e',nv50:'#73777f',nv60:'#8d9199',nv80:'#c3c7cf' }
-const toMuiColor = (main, light, dark, contrastText) => ({ main, light, dark, contrastText })
+const src = fs.readFileSync(path.join(process.cwd(), 'src', 'theme.js'), 'utf8')
+if (!/^import \{ createTheme \} from '@mui\/material\/styles'$/m.test(src)) {
+  console.log('FAIL  theme.js 的 import 语句与预期不符，加载 shim 需要同步更新')
+  process.exit(1)
+}
+const code = src
+  .replace(/^import \{ createTheme \} from '@mui\/material\/styles'$/m,
+           "const { createTheme } = require('@mui/material/styles');")
+  .replace(/^export (function|const|let|class)/gm, '$1')   // export function → function
+  .replace(/^export \{[^}]*\}\s*$/m, '')                    // 末尾的 export { ... } 去掉
+  + '\n;return { makeTheme, logColors, SHAPE, roles, MONO, FONT };'
 
+const { makeTheme, logColors, SHAPE, roles } = new Function('require', code)(require)
+
+const EXPECT = {
+  dark: { primaryMain: '#9ecaff', paper: '#0a0c10', divider: '#43474e' },
+  light: { primaryMain: '#0061a4', paper: '#ffffff', divider: '#c3c7cf' },
+}
+
+let failed = false
 for (const mode of ['light', 'dark']) {
-  const dark = mode === 'dark'
-  const r = dark
-    ? { primary: BLUE.p80, onPrimary: BLUE.p20, primaryContainer: BLUE.p30, onPrimaryContainer: BLUE.p90,
-        secondary: SECONDARY.s80, onSecondary: SECONDARY.s20, secondaryContainer: SECONDARY.s30, onSecondaryContainer: SECONDARY.s90,
-        tertiary: TERTIARY.t80, onTertiary: TERTIARY.t10, tertiaryContainer: TERTIARY.t30, onTertiaryContainer: TERTIARY.t90,
-        error: ERROR.e80, onError: ERROR.e20, errorContainer: ERROR.e30, onErrorContainer: ERROR.e90,
-        background: N.n6, surface: N.n6,
-        surfaceContainerLowest: N.n4, surfaceContainerLow: N.n10, surfaceContainer: N.n12,
-        surfaceContainerHigh: N.n17, surfaceContainerHighest: N.n22,
-        onSurface: N.n90, onSurfaceVariant: NV.nv80, outline: NV.nv60, outlineVariant: NV.nv30,
-        inverseSurface: N.n90, inverseOnSurface: N.n20 ?? '#293042' }
-    : { primary: BLUE.p40, onPrimary: BLUE.p100, primaryContainer: BLUE.p90, onPrimaryContainer: BLUE.p10,
-        secondary: SECONDARY.s40, onSecondary: '#ffffff', secondaryContainer: SECONDARY.s90, onSecondaryContainer: SECONDARY.s10,
-        tertiary: TERTIARY.t40, onTertiary: '#ffffff', tertiaryContainer: TERTIARY.t90, onTertiaryContainer: TERTIARY.t10,
-        error: ERROR.e40, onError: '#ffffff', errorContainer: ERROR.e90, onErrorContainer: ERROR.e10,
-        background: N.n98, surface: N.n98,
-        surfaceContainerLowest: N.n100, surfaceContainerLow: '#f3f3f6', surfaceContainer: '#eeedf0',
-        surfaceContainerHigh: '#e8e8eb', surfaceContainerHighest: '#e2e2e5',
-        onSurface: N.n10, onSurfaceVariant: NV.nv30, outline: NV.nv50, outlineVariant: NV.nv80,
-        inverseSurface: '#293042', inverseOnSurface: '#f3f3f6' }
-
   try {
-    const t = createTheme({
-      shape: { borderRadius: SHAPE.md },
-      palette: {
-        mode,
-        primary: toMuiColor(r.primary, r.primaryContainer, r.primary, r.onPrimary),
-        secondary: toMuiColor(r.secondary, r.secondaryContainer, r.secondary, r.onSecondary),
-        error: toMuiColor(r.error, r.errorContainer, r.error, r.onError),
-        info: toMuiColor(r.secondary, r.secondaryContainer, r.secondary, r.onSecondary),
-        success: toMuiColor(r.tertiary, r.tertiaryContainer, r.tertiary, r.onTertiary),
-        background: { default: r.background, paper: r.surfaceContainerLowest },
-        surfaceContainerLow: r.surfaceContainerLow,
-        onSurface: r.onSurface, onSurfaceVariant: r.onSurfaceVariant,
-        outline: r.outline, outlineVariant: r.outlineVariant,
-        primaryContainer: r.primaryContainer, onPrimaryContainer: r.onPrimaryContainer,
-        secondaryContainer: r.secondaryContainer, onSecondaryContainer: r.onSecondaryContainer,
-        tertiaryContainer: r.tertiaryContainer, onTertiaryContainer: r.onTertiaryContainer,
-        text: { primary: r.onSurface, secondary: r.onSurfaceVariant },
-        divider: r.outlineVariant,
-      },
-      components: {
-        MuiButton: { styleOverrides: { root: { borderRadius: SHAPE.full } } },
-        MuiOutlinedInput: { styleOverrides: { root: { borderRadius: SHAPE.xs } } },
-        MuiPaper: { styleOverrides: { outlined: { borderRadius: SHAPE.md } } },
-        MuiCard: { styleOverrides: { root: { borderRadius: SHAPE.lg } } },
-        MuiChip: { styleOverrides: { root: { borderRadius: SHAPE.sm } } },
-        MuiDialog: { styleOverrides: { paper: { borderRadius: SHAPE.xl } } },
-        MuiListItemButton: { styleOverrides: { root: { borderRadius: SHAPE.full } } },
-      },
-    })
-    console.log(`  OK    ${mode}`)
-    console.log(`          primary.main      = ${t.palette.primary.main}`)
-    console.log(`          primaryContainer  = ${t.palette.primaryContainer}`)
-    console.log(`          surfaceContainerLow = ${t.palette.surfaceContainerLow}`)
-    console.log(`          divider           = ${t.palette.divider}`)
-    console.log(`          Button/full=${t.components.MuiButton.styleOverrides.root.borderRadius}` +
-                `  Input/xs=${t.components.MuiOutlinedInput.styleOverrides.root.borderRadius}` +
-                `  Paper/md=${t.components.MuiPaper.styleOverrides.outlined.borderRadius}` +
-                `  Card/lg=${t.components.MuiCard.styleOverrides.root.borderRadius}` +
-                `  Chip/sm=${t.components.MuiChip.styleOverrides.root.borderRadius}` +
-                `  Dialog/xl=${t.components.MuiDialog.styleOverrides.paper.borderRadius}`)
-  } catch (e) {
-    console.log(`  FAIL  ${mode}: ${e.message}`)
-    process.exitCode = 1
+    const t = makeTheme(mode)
+    const e = EXPECT[mode]
+    const checks = [
+      ['primary.main', t.palette.primary.main, e.primaryMain],
+      ['background.paper', t.palette.background.paper, e.paper],
+      ['divider', t.palette.divider, e.divider],
+      ['surfaceContainerLow', t.palette.surfaceContainerLow, roles(mode).surfaceContainerLow],
+      ['onSurface', t.palette.onSurface, roles(mode).onSurface],
+      ['Switch track 44×24（宽×高）',
+        t.components.MuiSwitch.styleOverrides.root.width + 'x' + t.components.MuiSwitch.styleOverrides.root.height, '44x24'],
+      ['Switch thumb 纯白',
+        t.components.MuiSwitch.styleOverrides.switchBase['& .MuiSwitch-thumb'].backgroundColor, '#ffffff'],
+      ['按钮 textTransform none', t.components.MuiButton.styleOverrides.root.textTransform, 'none'],
+    ]
+    for (const [name, actual, expect] of checks) {
+      if (actual !== expect) {
+        console.log(`FAIL  ${mode} ${name}: 期望 ${expect}，实际 ${actual}`)
+        failed = true
+      }
+    }
+    const lc = logColors(mode)
+    for (const k of ['panelBg', 'panelBorder', 'time', 'banner', 'request', 'response', 'error', 'warn']) {
+      if (!lc[k]) { console.log(`FAIL  ${mode} logColors.${k} 缺失`); failed = true }
+    }
+    if (!failed) console.log(`OK    ${mode}  primary=${t.palette.primary.main}  paper=${t.palette.background.paper}  divider=${t.palette.divider}`)
+  } catch (err) {
+    console.log(`FAIL  ${mode}: ${err.message}`)
+    failed = true
   }
 }
+// 圆角刻度本身
+if (SHAPE.md !== 12 || SHAPE.full !== 9999) {
+  console.log('FAIL  SHAPE 刻度被改动')
+  failed = true
+}
+process.exitCode = failed ? 1 : 0

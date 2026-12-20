@@ -72,25 +72,29 @@ export function useProfiles() {
   }, [])
 
   const upsert = useCallback((profile) => {
+    // ★ id 生成与结果计算放在 updater 外面：React（StrictMode 下更是必然）
+  //   会双调用 updater，在里面做副作用（生成 id / 写外部变量）会得到
+  //   两次不同的结果，还会让 notify 显示的名称对不上真正保存的条目。
+    const now = Date.now()
     let result = profile
-    setProfiles((prev) => {
-      const now = Date.now()
-      if (profile.id) {
+    if (profile.id) {
+      setProfiles((prev) => {
         const next = prev.map((p) =>
           p.id === profile.id ? { ...p, ...profile, updated_at: now } : p)
-        result = next.find((p) => p.id === profile.id)
+        result = next.find((p) => p.id === profile.id) || result
         return next
-      }
-      const created = {
-        ...blankProfile(),
-        ...profile,
-        id: 'p' + now.toString(36) + Math.random().toString(36).slice(2, 6),
-        created_at: now,
-        updated_at: now,
-      }
-      result = created
-      return [...prev, created]
-    })
+      })
+      return result
+    }
+    const created = {
+      ...blankProfile(),
+      ...profile,
+      id: 'p' + now.toString(36) + Math.random().toString(36).slice(2, 6),
+      created_at: now,
+      updated_at: now,
+    }
+    result = created
+    setProfiles((prev) => [...prev, created])
     return result
   }, [])
 
@@ -110,10 +114,12 @@ export function exportProfiles(profiles) {
   const blob = new Blob([JSON.stringify({ app: 'astral-webui', version: 1, profiles }, null, 2)],
     { type: 'application/json' })
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
+  const url = URL.createObjectURL(blob)
+  a.href = url
   a.download = 'astral-machine-profiles.json'
   a.click()
-  URL.revokeObjectURL(a.href)
+  // ★ revoke 不能紧跟 click：部分浏览器在下载还没真正开始时就会失效
+  setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
 export async function importProfiles(file) {

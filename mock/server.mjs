@@ -37,6 +37,7 @@ const state = {
   purchased: [],           // ChargeGuard：同进程已买过的 chargeId
   logs: [],                // SSE 历史
   snapshot: null,
+  batchProgress: { running: false, done: 0, total: 0, message: '' },
 }
 
 // ---- 工具 ------------------------------------------------------------------
@@ -159,6 +160,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   const json = (code, body) => {
+    // ★ 防御：同一请求二次响应直接忽略（PS5.1 等客户端的 100-continue 预发送
+    //   曾让兜底 404 二次 writeHead 崩掉整个 mock 进程）
+    if (res.headersSent || res.writableEnded) return
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
     res.end(body)
   }
@@ -471,6 +475,131 @@ const server = http.createServer(async (req, res) => {
     return json(200, ok({ result: { out_dir: '(mock)/download', files } }))
   }
 
+  // ---- 跨设备批量进度（顶栏胶囊轮询它）----
+  if (p === '/api/batch/progress' && method === 'POST') {
+    const body = await readBody(req)
+    state.batchProgress = {
+      running: !!body.running,
+      done: Number(body.done || 0),
+      total: Number(body.total || 0),
+      message: String(body.message || ''),
+    }
+    return json(200, ok({ progress: state.batchProgress }))
+  }
+  if (p === '/api/batch/progress' && method === 'GET') {
+    return json(200, ok({ progress: state.batchProgress }))
+  }
+
+  // ---- 延迟回查（只读，真实实现也不要求登录）----
+  if (p === '/api/upsert/verify' && method === 'POST') {
+    const body = await readBody(req)
+    log('=== GetUserData / GetUserMusicDetailAll 开始运行 ===')
+    log('  回查 ' + (body.plays || []).length + ' 首（mock：一律视为已落库）')
+    log('=== 回查运行结束 ===')
+    return json(200, ok({ ok: true }))
+  }
+
+  // ---- 解锁缺口计算（只读）----
+  if (p === '/api/unlock/plan' && method === 'POST') {
+    const denied = needLogin()
+    if (denied) return denied
+    const body = await readBody(req)
+    const ids = [...new Set((body.music_ids || []).map(Number).filter((n) => n > 0))].sort((a, b) => a - b)
+    // mock：视作全部已解锁 → 永远 0 缺口，前端会显示"无需发包"
+    log('=== unlock_plan 开始运行 ===')
+    log('  输入 ' + ids.length + ' 个 musicId（mock：全部视为已解锁）')
+    log('=== unlock_plan 运行结束 ===')
+    return json(200, ok({ result: {
+      input_ids: ids.length,
+      gap_ids: [],
+      will_add: 0,
+      by_kind: {},
+      missing_ids: [],
+      skipped_ids: ids,
+      notes_sample: [],
+      unlock_master: !!body.unlock_master,
+      unlock_remaster: !!body.unlock_remaster,
+    } }))
+  }
+
+  // ---- 判定反推 / 物量 ----
+  const MOCK_CHARTS = {
+    '143:4': { title: 'Fragrance', counts: { tap: 441, hold: 19, slide: 192, touch: 0, break: 3 }, total: 655, level_text: '14+' },
+    '11538:0': { title: 'Dummy (mock)', counts: { tap: 600, hold: 80, slide: 60, touch: 20, break: 8 }, total: 768, level_text: '1' },
+  }
+  if (p === '/api/score/chart' && method === 'POST') {
+    const body = await readBody(req)
+    const hit = MOCK_CHARTS[`${Number(body.music_id)}:${Number(body.level)}`]
+    if (!hit) return json(404, fail('chart_not_found', 'mock 曲库里没有 musicId ' + body.music_id + ' L' + body.level, 404))
+    return json(200, ok({ result: {
+      music_id: Number(body.music_id), base_id: Number(body.music_id) % 10000,
+      title: hit.title, chart_type: Number(body.music_id) >= 10000 ? 'dx' : 'standard',
+      level: Number(body.level), level_text: hit.level_text,
+      counts: hit.counts, total: hit.total,
+    } }))
+  }
+  if (p === '/api/score/derive' && method === 'POST') {
+    const body = await readBody(req)
+    const c = body.counts || { tap: 600, hold: 60, slide: 60, touch: 10, break: 8 }
+    const names = ['tap', 'hold', 'slide', 'touch', 'break']
+    const counts = Object.fromEntries(names.map((n) => [n, Math.max(0, Number(c[n]) || 0)]))
+    const total = names.reduce((s, n) => s + counts[n], 0)
+    if (!total) return json(400, fail('bad_counts', '音符总数为 0', 400))
+    const target = Number(body.target_achievement_pct || 0)
+    // 全 CP 除「凑达成率损失的 Perfect」全塞给 tap —— mock 不求解器，给一个自洽矩阵即可
+    const loss = Math.max(0, Math.round(total * (101 - Math.min(target, 101)) / 101))
+    const matrix = Object.fromEntries(names.map((n) => [n, {
+      CriticalPerfect: n === 'tap' ? Math.max(0, counts[n] - loss) : counts[n],
+      Perfect: n === 'tap' ? loss : 0,
+      Great: 0, Good: 0, Miss: 0,
+    }]))
+    const judgeTotal = names.reduce((s, n) => s + counts[n], 0)
+    log('=== solve_reverse 开始运行 ===')
+    log('  目标 ' + target + '% / 物量 ' + total + '（mock：单行近似解）')
+    log('=== solve_reverse 运行结束 ===')
+    return json(200, ok({ result: {
+      music_id: Number(body.music_id), level: Number(body.level),
+      chart_path: null, song_name: null, from_counts: !body.chart_path,
+      total_notes: total, max_achievement_pct: counts.break > 0 ? 101 : 100,
+      target_pct: target, target_dx: body.target_dx ?? null,
+      mode: 'mock', fallback_note: 'mock 后端不跑真实求解器，返回的是自洽近似解',
+      truncated: false,
+      rows: [{
+        judges_total: { cp: judgeTotal - loss, perfect: loss, great: 0, good: 0, miss: 0 },
+        judge_matrix: matrix,
+        exact: false, verified: false,
+        achievement_min_pct: Math.max(0, target - 0.05),
+        achievement_max_pct: Math.min(counts.break > 0 ? 101 : 100, target + 0.05),
+        achievement_pct: Math.min(counts.break > 0 ? 101 : 100, Math.max(0, target)),
+        covers_target: true, error_pct: 0,
+        dx: 3 * judgeTotal - loss, dx_min: 0, dx_max: 3 * judgeTotal,
+      }],
+    } }))
+  }
+
+  // ---- 计费档位（只读，真实实现不要求登录）----
+  if (p === '/api/charge/game' && method === 'POST') {
+    return json(200, ok({ result: {
+      gameChargeList: [2, 3, 4, 5, 6].map((id) => ({ chargeId: id, name: id + '倍チケット', stock: 1 })),
+    } }))
+  }
+
+  // ---- 强制登出（应急，不拦写操作）----
+  if (p === '/api/logout/force' && method === 'POST') {
+    log('=== UserLogout（强制）开始运行 ===')
+    const saved = state.loggedIn ? { user_id: state.userId } : null
+    state.loggedIn = false
+    state.userId = 0
+    state.loginDt = 0
+    state.snapshot = null
+    state.chargeRead = false
+    state.purchased = []
+    log('  [运行结果] 成功 True（耗时 48 ms）')
+    log('=== UserLogout（强制）运行结束 ===')
+    return json(200, ok({ result: { logged_out: !!saved, user_id: saved ? saved.user_id : 0 }, session: session() }))
+  }
+
+  console.error('[mock] 未匹配的请求：' + method + ' ' + p)
   json(404, fail('not_found', '未知路径：' + method + ' ' + p, 404))
 })
 

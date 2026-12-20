@@ -111,6 +111,7 @@ export const api = {
   batchProgress: () => req('/batch/progress'),
   updateBatchProgress: (progress) => req('/batch/progress', { method: 'POST', body: progress }),
   unlock: (payload) => req('/unlock', { method: 'POST', body: payload }),
+  unlockPlan: (payload) => req('/unlock/plan', { method: 'POST', body: payload }),
 
   chargeList: () => req('/charge/list', { method: 'POST', body: {} }),
   chargeBuy: (payload) => req('/charge/buy', { method: 'POST', body: payload }),

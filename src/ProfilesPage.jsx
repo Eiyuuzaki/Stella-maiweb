@@ -5,8 +5,8 @@
 //   后端不支持时降级为「复制 config.py 片段自己粘贴」。
 import React from 'react'
 import {
-  Alert, Box, Button, Chip, Divider, Grid, IconButton, Paper, Stack,
-  Table, TableBody, TableCell, TableHead, TableRow, TextField, Tooltip,
+  Alert, Box, Button, Chip, Grid, IconButton, Stack,
+  Table, TableBody, TableCell, TableHead, TableRow, Tooltip,
   Typography,
 } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
@@ -20,7 +20,7 @@ import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import { useApp } from './store.jsx'
 import { api } from './api.js'
 import {
-  Section, JsonBox, NumField, TextField2, StatusChip, DangerConfirm, BusyChip,
+  Section, JsonBox, NumField, TextField2, StatusChip, DangerConfirm,
 } from './components.jsx'
 import {
   useProfiles, useConfigCapability, CONFIG_FIELDS, blankProfile,
@@ -28,8 +28,8 @@ import {
 } from './profiles.js'
 
 export default function ProfilesPage() {
-  const { session, busy, act, notify, setPage } = useApp()
-  const { profiles, activeId, active, setActive, upsert, remove } = useProfiles()
+  const { session, busy, act, notify } = useApp()
+  const { profiles, activeId, setActive, upsert, remove } = useProfiles()
   const cap = useConfigCapability()
 
   const [draft, setDraft] = React.useState(() => ({ ...blankProfile() }))
@@ -48,13 +48,6 @@ export default function ProfilesPage() {
     setEditingId('')
     setName('')
     setNote('')
-  }
-
-  function startEdit(p) {
-    setDraft({ ...blankProfile(), ...p })
-    setEditingId(p.id)
-    setName(p.name || '')
-    setNote(p.note || '')
   }
 
   async function saveProfile() {
@@ -352,7 +345,7 @@ export default function ProfilesPage() {
           </Grid>
         </Grid>
 
-        <Stack direction="row" spacing={2} alignItems="center" sx={{ mt: 2, flexWrap: 'wrap', gap: 1 }}>
+        <Stack useFlexGap direction="row" spacing={2} alignItems="center" sx={{ mt: 2, flexWrap: 'wrap', gap: 1 }}>
           <Button
             variant="outlined"
             startIcon={<TravelExploreIcon />}
@@ -434,4 +427,3 @@ export default function ProfilesPage() {
     </Box>
   )
 }
-

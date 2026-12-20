@@ -1,8 +1,7 @@
 // 扫码登录页 + 会话状态 + 实时日志流。
 import React from 'react'
 import {
-  Alert, Box, Button, Chip, Dialog, DialogActions, DialogContent,
-  DialogContentText, DialogTitle, Grid, Paper, Stack, TextField, Typography,
+  Alert, Box, Button, Chip, Grid, Paper, Stack, TextField, Typography,
   IconButton, Tooltip,
 } from '@mui/material'
 import QrCodeIcon from '@mui/icons-material/QrCode'
@@ -18,7 +17,7 @@ import HourglassEmptyIcon from '@mui/icons-material/HourglassEmpty'
 
 export default function LoginPage() {
   const {
-    session, logs, streamState, act, clearLogs, health, busy,
+    session, logs, streamState, act, clearLogs, busy,
     logColors: lc, setPage,
   } = useApp()
   const { active: activeProfile } = useProfiles()
@@ -77,7 +76,7 @@ export default function LoginPage() {
     <Stack spacing={2}>
       <Section
         title="机台标识"
-        subtitle="来自 Astral/config.py —— 没填的话任何请求都会被服务端拒绝"
+        subtitle={null}
         right={
           <Stack direction="row" spacing={1} alignItems="center">
             {activeProfile && (
@@ -117,21 +116,16 @@ export default function LoginPage() {
           >
             {/* ★ 拆成两行：主句一句话一行；功能亮点用小字第二行，逐项以「·」分隔
                 避免整段挤成折行乱麻 */}
-            <Box>
-              <Typography variant="body2" sx={{ fontWeight: 500 }}>
-                还没有配置机台标识 —— 请到「机台预设」页填写
-              </Typography>
-              <Typography variant="caption" color="inherit" sx={{ opacity: 0.75, display: 'block', mt: 0.25, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                支持多预设切换 · 从 ALL.Net 认证服务器反查 · 一键写入 config.py
-              </Typography>
-            </Box>
+            <Typography variant="body2" sx={{ fontWeight: 500 }}>
+              还没有配置机台标识 —— 请到「机台预设」页填写
+            </Typography>
           </Alert>
         )}
       </Section>
 
       <Section
         title="扫码登录"
-        subtitle="二维码从机台「扫码登录」界面获取，有效期 10 分钟（不是按次数计量）"
+        subtitle="二维码有效期 10 分钟"
         right={
           <StatusChip ok={loggedIn}>
             {loggedIn ? `已登录 · user ${session.user_id}` : '未登录'}
@@ -230,11 +224,8 @@ export default function LoginPage() {
         </Section>
       )}
 
-      {/* ★ 后端连接面板自带 MD3 Title Large 头部与状态，Section 不再传 title/right
-            （否则出现两个"后端连接"标题） */}
-      <Section>
-        <BackendPanel />
-      </Section>
+      {/* ★ 后端连接面板自渲染标准 Section（title + right 槽），与上方卡片同构 */}
+      <BackendPanel />
     </Stack>
   )
 
@@ -255,18 +246,17 @@ export default function LoginPage() {
           <Section
             fill
             title="实时日志"
-            subtitle="Astral api 的全部调用都会自动记录在这里（和 logs/latest.log 同步）"
+            subtitle="与 logs/latest.log 同步"
             right={
               <Stack direction="row" spacing={1} alignItems="center">
-                <Chip
-                  size="small"
-                  variant="outlined"
-                  color={streamState === 'open' ? 'success'
-                    : streamState === 'connecting' ? 'warning' : 'error'}
-                  label={streamState === 'open' ? '已连接'
+                <StatusChip
+                  ok={streamState === 'open' ? true : streamState === 'connecting' ? undefined : false}
+                  tone={streamState === 'connecting' ? 'warning' : undefined}
+                >
+                  {streamState === 'open' ? '已连接'
                     : streamState === 'connecting' ? '连接中'
                     : streamState === 'timeout' ? '连不上（检查后端）' : '已关闭'}
-                />
+                </StatusChip>
                 <Tooltip title="清空">
                   <IconButton size="small" onClick={clearLogs}>
                     <DeleteSweepIcon fontSize="small" />

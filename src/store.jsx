@@ -1,6 +1,6 @@
 // 全局状态：会话、日志流、主题、Snackbar。
 // 用 Context 而不是 redux —— 状态面很窄，没必要引依赖。
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { api, subscribeLog, fmtTime } from './api.js'
 import { logColors } from './theme.js'
 
@@ -63,6 +63,16 @@ export function AppProvider({ children }) {
     refreshStatus()
   }, [refreshStatus])
 
+  // ★ 重新探测：「重新探测」按钮必须能真的刷新 health 状态 ——
+  //   之前组件里只调了 api.health() 而没有 setter，点了界面上什么都不会变。
+  const recheckHealth = useCallback(async () => {
+    try {
+      setHealth(await api.health())
+    } catch (e) {
+      setHealth({ ok: false, error: e.message, kind: e.kind })
+    }
+  }, [])
+
   // ---- 日志流 ----
   useEffect(() => {
     const close = subscribeLog(
@@ -81,6 +91,10 @@ export function AppProvider({ children }) {
   const notify = useCallback((kind, text) => {
     setToast({ kind, text, id: Date.now() })
   }, [])
+
+  // ★ toast 必须有清空路径：Snackbar 是受控组件，autoHideDuration 到点只调
+  //   onClose，父组件不把 open 置回 false 就会一直挂着（实测 12 秒后仍在）。
+  const clearToast = useCallback(() => setToast(null), [])
 
   const clearLogs = useCallback(() => setLogs([]), [])
 
@@ -112,11 +126,11 @@ export function AppProvider({ children }) {
     () => ({
       mode, toggleMode,
       session, health, logs, streamState, toast, busy, page, setPage,
-      refreshStatus, notify, clearLogs, act,
+      refreshStatus, notify, clearToast, clearLogs, act, recheckHealth,
       logColors: logColors(mode),
     }),
     [mode, toggleMode, session, health, logs, streamState, toast, busy, page, setPage,
-      refreshStatus, notify, clearLogs, act],
+      refreshStatus, notify, clearToast, clearLogs, act, recheckHealth],
   )
 
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>

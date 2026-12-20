@@ -1,7 +1,7 @@
 // 收藏品。和解锁歌曲使用同一个 userItemList，但类别不同。
 import React from 'react'
 import { Alert, Button, MenuItem, Stack, TextField } from '@mui/material'
-import { DangerConfirm, JsonBox, NumField, Section, StatusChip } from './components.jsx'
+import { DangerConfirm, JsonBox, NumField, Section, StatusChip, NeedLogin } from './components.jsx'
 import { api } from './api.js'
 import { useApp } from './store.jsx'
 
@@ -47,6 +47,8 @@ export default function CollectionPage() {
     }
   }
 
+  // ★ 挂载/登录态变化时拉一次快照；reload 是渲染期重建的闭包，刻意不入依赖
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   React.useEffect(() => { reload() }, [loggedIn])
 
   async function submit(send, action = 'grant') {
@@ -82,18 +84,23 @@ export default function CollectionPage() {
 
   return (
     <Stack spacing={2}>
-      {!loggedIn && <Alert severity="info">登录后才能读取和修改收藏品。</Alert>}
-      <Section title="已有收藏品" subtitle={`${filtered.length} 条，不展开全部编号`} right={<StatusChip ok={loggedIn}>{loggedIn ? '已登录' : '未登录'}</StatusChip>}>
+      <NeedLogin
+        title="收藏品"
+        desc="向 userItemList 写入收藏品（称号 / 头像 / 搭档 / 背景板等）。登录后才能读取已有列表和执行发放 / 伪删除。"
+      />
+      <Section title="已有收藏品" right={<StatusChip ok={loggedIn}>{loggedIn ? '已登录' : '未登录'}</StatusChip>}>
         <TextField select size="small" label="类别" value={kind} onChange={(event) => setKind(Number(event.target.value))} sx={{ minWidth: 180 }}>
           {KINDS.map(([value, label]) => <MenuItem key={value} value={value}>{`${label} (${value})`}</MenuItem>)}
         </TextField>
-        <Alert severity="info" sx={{ mt: 2 }}>
-          {itemId
-            ? (filtered.some((item) => String(item.itemId) === String(itemId)) ? `编号 ${itemId} 已拥有` : `编号 ${itemId} 未找到`)
-            : '输入编号后再查询，避免一次显示几千条。'}
-        </Alert>
+        {itemId && (
+          <Alert severity="info" sx={{ mt: 2 }}>
+            {filtered.some((item) => String(item.itemId) === String(itemId))
+              ? `编号 ${itemId} 已拥有`
+              : `编号 ${itemId} 未找到`}
+          </Alert>
+        )}
       </Section>
-      <Section title="发放或伪删除" subtitle="已有编号写更新，没有的编号写新增。">
+      <Section title="发放或伪删除">
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
           <NumField label="收藏品编号" value={itemId} onChange={setItemId} sx={{ maxWidth: 220 }} />
           <Button variant="outlined" disabled={!loggedIn || busy} onClick={() => submit(false)}>预检</Button>
@@ -108,7 +115,7 @@ export default function CollectionPage() {
         body={{ main: '此操作会发送真实结算包。', rows: [['类别', kind], ['编号', itemId || '—'], ['stock', confirm === 'remove' ? 0 : 1]] }}
         busy={busy}
         onCancel={() => setConfirm(null)}
-        onConfirm={() => { const action = confirm; setConfirm(null); submit(true, action) }}
+        onOk={() => { const action = confirm; setConfirm(null); submit(true, action) }}
       />
     </Stack>
   )

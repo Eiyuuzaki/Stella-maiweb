@@ -51,7 +51,7 @@ function usable(url) {
 
 export function resolveApiBase({ search = '', storage = null, envBase = '' } = {}) {
   // 1) ?api=
-  let q = ''
+  let q
   try {
     q = new URLSearchParams(search).get(QUERY_KEY) || ''
   } catch {
@@ -61,7 +61,7 @@ export function resolveApiBase({ search = '', storage = null, envBase = '' } = {
   if (q) return { base: q, source: 'query' }
 
   // 2) localStorage
-  let ls = ''
+  let ls
   try {
     ls = storage ? storage.getItem(LS_KEY) || '' : ''
   } catch {
