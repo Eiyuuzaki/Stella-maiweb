@@ -39,6 +39,7 @@ export default function SnapshotPage() {
   const [node, setNode] = React.useState('userData')
   const [currentBusy, setCurrentBusy] = React.useState(false)
   const [savedBusy, setSavedBusy] = React.useState(null)
+  const [viewVersion, setViewVersion] = React.useState(0)
   const viewSeq = React.useRef(0)
   const savedSeq = React.useRef(0)
   const sessionRef = React.useRef(session)
@@ -49,6 +50,9 @@ export default function SnapshotPage() {
   React.useEffect(() => {
     ++viewSeq.current
     setViewed(null)
+    // 在途请求被作废时其 seq 守卫会跳过 busy 清理，这里同步复位防 busy 卡死
+    setCurrentBusy(false)
+    setSavedBusy(null)
   }, [userId, session?.logged_in])
 
   // SF-25：存档列表使用独立序号，较晚发起的请求优先落地。
@@ -70,6 +74,8 @@ export default function SnapshotPage() {
     const out = await act(() => api.snapshot(), { refresh: false })
     if (seq === viewSeq.current && requestUserId === sessionRef.current?.user_id && sessionRef.current?.logged_in && out) {
       setViewed({ source: 'session', user_id: requestUserId, data: out.result })
+      setViewVersion((v) => v + 1)
+      setNode((prev) => (out.result?.nodes?.[prev] !== undefined ? prev : 'userData'))
     }
     if (seq === viewSeq.current) setCurrentBusy(false)
   }
@@ -81,6 +87,7 @@ export default function SnapshotPage() {
     const out = await act(() => api.savedSnapshot(savedUserId), { refresh: false })
     if (seq === viewSeq.current && out) {
       setViewed({ source: 'saved', user_id: savedUserId, data: out.result })
+      setViewVersion((v) => v + 1)
       setNode('userData')
     }
     if (seq === viewSeq.current) setSavedBusy(null)
@@ -88,18 +95,20 @@ export default function SnapshotPage() {
 
   React.useEffect(() => { refreshSaved() }, [])
 
-  const viewedData = viewed?.data
-  const title = viewed?.source === 'saved'
-    ? `存档快照 · userId ${viewed.user_id}`
+  // 渲染期账号校验：账号切换后 effect 清理前的一帧也不展示旧账号会话快照
+  const visibleViewed = viewed && (viewed.source === 'saved' || viewed.user_id === userId) ? viewed : null
+  const viewedData = visibleViewed?.data
+  const title = visibleViewed?.source === 'saved'
+    ? `存档快照 · userId ${visibleViewed.user_id}`
     : '当前会话快照'
-  const statusLabel = viewed?.source === 'saved' ? '存档快照' : '当前会话'
-  const activeUserId = viewed?.source === 'saved' ? viewed.user_id : userId
+  const statusLabel = visibleViewed?.source === 'saved' ? '存档快照' : '当前会话'
+  const activeUserId = visibleViewed?.source === 'saved' ? visibleViewed.user_id : userId
 
   return (
     <Box>
       <Section
         title={title}
-        subtitle={viewed?.source === 'saved'
+        subtitle={visibleViewed?.source === 'saved'
           ? '正在查看本地存档数据'
           : '登录时抓取的 19 个节点基线数据（上传成绩 / 解锁 / 用票的差分前提）'}
         right={
@@ -137,7 +146,7 @@ export default function SnapshotPage() {
               </Typography>
               {/* SF-23：节点及来源身份变化时重建分页视图，防止沿用旧页码。 */}
               <NodeView
-                key={`${node}:${viewed?.source}:${activeUserId}`}
+                key={`${node}:${visibleViewed?.source}:${activeUserId}:${viewVersion}`}
                 value={viewedData.nodes?.[node]}
               />
             </Box>

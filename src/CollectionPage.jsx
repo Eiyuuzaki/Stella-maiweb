@@ -44,6 +44,13 @@ export default function CollectionPage() {
   const submitSeqRef = React.useRef(0)
   const sessionRef = React.useRef(session)
   React.useEffect(() => { sessionRef.current = session }, [session])
+  const mountedRef = React.useRef(true)
+  // 卸载时作废在途 reload/submit 的落地
+  React.useEffect(() => () => {
+    mountedRef.current = false
+    reloadSeqRef.current += 1
+    submitSeqRef.current += 1
+  }, [])
   const loggedIn = !!session?.logged_in
 
   async function reload() {
@@ -113,10 +120,11 @@ export default function CollectionPage() {
       confirm: send,
       verify_landing: false,
     }), { successText: send ? '收藏品请求已发送' : '预检完成' })
-    // SF-25：旧账号/旧序号的提交结果不得写入当前屏幕；后续 reload 也由其自身序号及账号守卫保护。
-    if (submitSeq !== submitSeqRef.current || requestUserId !== sessionRef.current?.user_id) return
-    if (out) setResult(out)
-    if (send && requestUserId === sessionRef.current?.user_id) await reload()
+    // SF-25：旧序号的结果不写入当前屏幕；但 send 已在服务端成功时必须刷新基线，
+    // 不能因被更新的提交 supersede 就跳过 reload（基线会停留在旧状态）
+    if (!mountedRef.current || requestUserId !== sessionRef.current?.user_id) return
+    if (out && submitSeq === submitSeqRef.current) setResult(out)
+    if (send && out) await reload()
   }
 
   const filtered = items.filter((item) => Number(item.itemKind) === kind)

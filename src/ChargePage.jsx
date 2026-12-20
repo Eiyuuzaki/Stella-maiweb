@@ -34,15 +34,20 @@ export default function ChargePage() {
   const [buyBinding, setBuyBinding] = React.useState(null)
   const [useBinding, setUseBinding] = React.useState(null)
   const requestSeq = React.useRef(0)
+  const mountedRef = React.useRef(true)
   const currentUserId = React.useRef(session?.logged_in ? session?.user_id : null)
 
-  const held = charges?.held || []
+  React.useEffect(() => () => { mountedRef.current = false }, [])
+
+  // 数据按账号归属渲染：切换账号后 effect 清理前的一帧也不展示旧账号票券
+  const chargesOwnerOk = charges?.__owner === (session?.logged_in ? session?.user_id : null)
+  const held = chargesOwnerOk ? (charges?.held || []) : []
   const readOnly = !session?.logged_in
 
   // SF-24：账号切换/登出立即清理旧账号页面状态，并为新账号自动刷新。
   React.useEffect(() => {
     currentUserId.current = session?.logged_in ? session?.user_id : null
-    const seq = ++requestSeq.current
+    requestSeq.current += 1
     setCharges(null)
     setGuard(null)
     setResult(null)
@@ -54,7 +59,8 @@ export default function ChargePage() {
     setLoadState(session?.logged_in ? 'loading' : 'idle')
     if (session?.logged_in) refresh()
     return () => {
-      if (requestSeq.current === seq) requestSeq.current += 1
+      // 无条件作废在途请求（refresh 内部还会再递增序号，条件判断会漏失效）
+      requestSeq.current += 1
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.user_id, session?.logged_in])
@@ -66,9 +72,9 @@ export default function ChargePage() {
     const seq = ++requestSeq.current
     setLoadState('loading')
     const out = await act(() => api.chargeList(), { refresh: false })
-    if (seq !== requestSeq.current || currentUserId.current !== requestUserId) return null
+    if (!mountedRef.current || seq !== requestSeq.current || currentUserId.current !== requestUserId) return null
     if (out) {
-      setCharges(out.result)
+      setCharges(out.result ? { ...out.result, __owner: requestUserId } : null)
       setGuard(out.result?.guard || null)
       setLoadState('ready')
       return out
@@ -96,9 +102,11 @@ export default function ChargePage() {
       () => api.chargeBuy({ charge_id: Number(targetChargeId), confirm: send }),
       { successText: send ? '已购买' : '预检完成：未发包' },
     )
+    if (!mountedRef.current) return
     if (out && currentUserId.current === userId && loginStillMatches(userId)) setResult(out)
     // SF-25：账号已变化时不以旧闭包发起 refresh，避免作废新账号在途请求的序号。
-    if (currentUserId.current === userId) await refresh()
+    // act 失败（守卫拒绝/网络错误）时不自动刷新，避免二次失败覆盖既有状态。
+    if (out && currentUserId.current === userId) await refresh()
   }
 
   // SF-26：预检入口也复核登录状态；确认操作始终使用打开确认时绑定的票券参数。
@@ -111,13 +119,16 @@ export default function ChargePage() {
     const targetTicketId = binding?.ticketId ?? ticketId
     const targetChargeId = binding?.chargeId ?? (targetTicketId === '' ? held[0]?.chargeId : Number(targetTicketId))
     if (!loginStillMatches(userId)) return
+    // 空 ticketId 时发送确认绑定的 chargeId，使提交载荷与确认目标一致（不依赖服务端自动选票）
+    const payloadTicketId = targetTicketId === '' ? (targetChargeId ?? null) : Number(targetTicketId)
     const out = await act(
-      () => api.chargeUse({ ticket_id: targetTicketId === '' ? null : Number(targetTicketId), confirm: send }),
+      () => api.chargeUse({ ticket_id: payloadTicketId, confirm: send }),
       { successText: send ? '已消耗' : '预检完成：未发包' },
     )
+    if (!mountedRef.current) return
     if (out && currentUserId.current === userId && loginStillMatches(userId)) setResult(out)
     // SF-25：账号已变化时不以旧闭包发起 refresh，避免作废新账号在途请求的序号。
-    if (currentUserId.current === userId) await refresh()
+    if (out && currentUserId.current === userId) await refresh()
   }
 
   function openBuyConfirm() {
@@ -165,7 +176,8 @@ export default function ChargePage() {
   }
 
   const purchased = guard?.purchased || []
-  const hasPurchased = purchased.some((id) => Number(id) === Number(chargeId))
+  // 闸门口径取严：本进程买过任意 chargeId 即视为不允许再买（后端按 id 还是全局未确认，取防封号的严口径）
+  const hasPurchased = purchased.length > 0
   const age = Number(guard?.last_read_age)
   const freshReady = Boolean(guard?.has_fresh_read && loadState === 'ready')
   const gateSeverity = freshReady && held.length === 0 && !hasPurchased ? 'success' : 'warning'
@@ -220,7 +232,7 @@ export default function ChargePage() {
                 （空 —— 账号没有任何票券记录）
               </TableCell></TableRow>
             )}
-            {charges !== null && (charges?.list || []).map((c) => (
+            {chargesOwnerOk && charges !== null && (charges?.list || []).map((c) => (
               <TableRow key={c.chargeId} selected={Number(c.stock) > 0}>
                 <TableCell sx={{ fontFamily: 'monospace' }}>{c.chargeId}</TableCell>
                 <TableCell>{TICKETS.find((t) => t.id === c.chargeId)?.name || '—'}</TableCell>
@@ -246,7 +258,7 @@ export default function ChargePage() {
                 : held.length > 0
                   ? '账号当前已持有功能票，闸门不允许购买。'
                   : hasPurchased
-                    ? '本进程已购买当前 chargeId，闸门不允许再次购买。'
+                    ? `本进程已购买过（chargeId ${purchased.join(', ')}），闸门不允许再次购买。`
                     : `已登记「刚查过票券」（${Number.isFinite(age) ? age.toFixed(0) : '—'} 秒前，新鲜度窗口 ${guard.fresh_sec} 秒）—— 允许购买`}
             {purchased.length > 0 && (
               <> · 本进程已买过：{purchased.join(', ')}（同账号同进程只允许买一次）</>
