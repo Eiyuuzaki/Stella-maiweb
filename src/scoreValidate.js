@@ -135,11 +135,15 @@ export function achievementJudgeErrors(achievementPct, j, totalCombo) {
     && values.great === 0
     && values.good === 0
 
-  if (achievementPct >= 101 - 0.001 && !allCriticalPerfect) {
+  // 生成端的达成率量化到 4 位小数：非 101 的合法 AP（如 100.999%/100.9999%）带 Perfect
+  // 时不得再被当成 101% 必须全 CP；全 CP 的达成率容差同步收紧到 4 位小数精度。
+  if (achievementPct >= 101 - 1e-6 && !allCriticalPerfect) {
     errors.push('101% 达成率只可能是全 CP 判定')
   }
 
-  if (allCriticalPerfect && Math.abs(achievementPct - 101) > 0.001) {
+  // 101 - 100.9999 在 IEEE754 下是 0.0001000000000033，需带极小容差，
+  // 否则 4 位小数精度边界上的全 CP（100.9999%）会被误判为超过 101% 容差。
+  if (allCriticalPerfect && Math.abs(achievementPct - 101) > 0.0001 + 1e-9) {
     errors.push('全 CP 判定的达成率必须约为 101%')
   }
 
@@ -150,7 +154,7 @@ export function achievementJudgeErrors(achievementPct, j, totalCombo) {
     && values.good === 0
     && values.miss === 0
 
-  if (allPerfect && Math.abs(achievementPct - 100.5) > 0.001) {
+  if (allPerfect && Math.abs(achievementPct - 100.5) > 0.001 + 1e-9) {
     errors.push('全 Perfect 判定的达成率必须约为 100.5%')
   }
 

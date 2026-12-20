@@ -8,44 +8,88 @@
 import {
   resolveApiBase,
   LS_KEY,
+  QUERY_KEY,
   SOURCE_LABELS,
   normalize,
+  parseApiBase,
   hostOf,
   isLoopbackHost,
 } from './apibase.js'
 
+const PAGE_SEARCH = typeof location !== 'undefined' ? location.search : ''
+const PAGE_STORAGE = typeof localStorage !== 'undefined' ? localStorage : null
 const RESOLVED = resolveApiBase({
-  search: typeof location !== 'undefined' ? location.search : '',
-  storage: typeof localStorage !== 'undefined' ? localStorage : null,
+  search: PAGE_SEARCH,
+  storage: PAGE_STORAGE,
   envBase: import.meta.env?.VITE_API_BASE || '',
 })
 
 export const API_SOURCE = RESOLVED.source
 export const API_SOURCE_LABELS = SOURCE_LABELS[RESOLVED.source] || RESOLVED.source
-export const API_HOST = hostOf(RESOLVED.base)
 
-function hostnameOfHost(host) {
+// 记录被 usable() 拒绝的畸形/非 http(s) 首选地址：绝不用于 fetch（base 已回退），
+// 但 API_FOREIGN 仍按外域处理（fail-closed），不把空 host 静默当同源。
+function rejectedApiSource() {
+  let raw = ''
   try {
-    return new URL('http://' + host).hostname
+    raw = new URLSearchParams(PAGE_SEARCH).get(QUERY_KEY) || ''
   } catch {
-    return ''
+    raw = ''
   }
+  const candidates = [{ value: raw, source: 'query' }]
+  try {
+    candidates.push({ value: PAGE_STORAGE ? PAGE_STORAGE.getItem(LS_KEY) || '' : '', source: 'storage' })
+  } catch {
+    /* storage 不可用时忽略 */
+  }
+  for (const candidate of candidates) {
+    const value = normalize(candidate.value)
+    if (!value) continue
+    // 只记录实际生效的最高优先级非空地址；低优先级残留不影响已选中的有效地址
+    return parseApiBase(value).valid ? null : { value, source: candidate.source }
+  }
+  return null
 }
 
-export const API_FOREIGN = Boolean(
-  (API_SOURCE === 'query' || API_SOURCE === 'storage') &&
-  API_HOST &&
+const REJECTED_API = rejectedApiSource()
+export const API_HOST = hostOf(RESOLVED.base)
+  || (REJECTED_API ? (hostOf(REJECTED_API.value) || REJECTED_API.value) : '')
+
+function readPageUrl() {
+  if (typeof location === 'undefined') return null
+  try {
+    if (location.href) return new URL(location.href)
+  } catch {
+    /* 继续尝试用 host/protocol 拼出页面 URL */
+  }
+  try {
+    const protocol = location.protocol || 'http:'
+    const host = location.host || location.hostname
+    if (host) return new URL(`${protocol}//${host}`)
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+const PAGE_URL = readPageUrl()
+
+// 外域判定 fail-closed：任何非同源、非白名单 loopback、非 http(s) 或
+// 解析失败的非相对路径基址一律按外域处理，绝不把空 host 当成同源。
+function isForeignApiBase(base, source) {
+  if (source !== 'query' && source !== 'storage') return false
+  if (!base) return false
+  const parsed = parseApiBase(base, PAGE_URL?.href || undefined)
+  if (parsed.relative) return false
+  if (!parsed.valid || !parsed.http) return true
+  if (!PAGE_URL) return true
   // loopback 仅在页面本身也是 loopback 时豁免：非本机页面被 ?api= 指向本机服务同样要确认
-  !(
-    isLoopbackHost(hostnameOfHost(API_HOST)) &&
-    typeof location !== 'undefined' &&
-    isLoopbackHost(location.hostname)
-  ) &&
-  (
-    typeof location === 'undefined' ||
-    API_HOST !== location.host
-  ),
-)
+  if (isLoopbackHost(parsed.hostname) && isLoopbackHost(PAGE_URL.hostname)) return false
+  return parsed.origin !== PAGE_URL.origin
+}
+
+export const API_FOREIGN = isForeignApiBase(RESOLVED.base, API_SOURCE)
+  || Boolean(REJECTED_API)
 // 旧名保留为别名：现有调用点的守卫自动覆盖 storage 来源
 export const API_QUERY_FOREIGN = API_FOREIGN
 
@@ -69,7 +113,8 @@ export function confirmForeignApi(actionLabel) {
     return false
   }
 
-  const sourceText = API_SOURCE === 'query'
+  const foreignSource = REJECTED_API?.source || API_SOURCE
+  const sourceText = foreignSource === 'query'
     ? '由 URL 参数 ?api= 指定'
     : '由本机保存的后端地址设置指定'
   const confirmed = window.confirm(
@@ -90,7 +135,9 @@ export function clearQueryApi() {
 
 export function setApiBase(url) {
   const v = normalize(url)
-  if (v) localStorage.setItem(LS_KEY, v)
+  // 只持久化可解析为 http(s) 地址/协议相对/根相对路径的值，畸形伪协议不入库
+  const base = v && parseApiBase(v).valid ? v : ''
+  if (base) localStorage.setItem(LS_KEY, base)
   else localStorage.removeItem(LS_KEY)
   clearQueryApi()
 }

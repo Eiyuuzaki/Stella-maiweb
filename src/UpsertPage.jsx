@@ -11,7 +11,7 @@ import AutoModeIcon from '@mui/icons-material/AutoMode'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import { useApp } from './store.jsx'
 import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
-import { dxForStar } from './dxStars.js'
+import { apJudgeMatrix, dxForStar } from './dxStars.js'
 import { aggregateJudges, badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
 import {
   Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip,
@@ -557,8 +557,8 @@ export default function UpsertPage() {
     if (noMiss) combo = 1
     if (noMiss && noGood) combo = 2
     if (noMiss && noGood && noGreat) combo = 3
-    // AP+ 须全 CP 且达成率约为 101%。
-    if (allCP && achv >= 101 - 0.001) combo = 4
+    // AP+ 须全 CP 且达成率达到理论值 101%（4 位小数精度内不再把 100.999% 当 101%）。
+    if (allCP && achv >= 101 - 1e-6) combo = 4
     const judgeTotal = boxes.reduce((sum, box) => sum + sumBox(box), 0)
     setJudge({
       tap: toUi(m.tap), hold: toUi(m.hold), slide: toUi(m.slide),
@@ -678,24 +678,16 @@ export default function UpsertPage() {
       // AP+：全部 CP
       for (const k of Object.keys(alloc)) next[k].CriticalPerfect = alloc[k]
     } else if (combo === 3) {
-      // AP：无 Great 以下，CP/P 混搭（按达成率给 CP 比例）
-      for (const k of Object.keys(alloc)) {
-        const n = alloc[k]
-        const cp = Math.min(n, Math.max(0, Math.round(n * (achv - 100.5) * 2)))
-        next[k].CriticalPerfect = Math.min(cp, n)
-        next[k].Perfect = n - next[k].CriticalPerfect
-      }
-      if (achv < 101 && alloc.break > 0 && next.break.Perfect === 0) {
-        const donor = Object.keys(next).find((key) => next[key].Perfect > 0)
-        if (donor) {
-          next[donor].Perfect -= 1
-          next[donor].CriticalPerfect += 1
-          next.break.CriticalPerfect -= 1
-          next.break.Perfect += 1
-        } else {
-          next.break.CriticalPerfect -= 1
-          next.break.Perfect += 1
+      // AP：无 Great 以下，达成率决定 CP/Perfect（与 judgesForDx/planRow 共用生成器）；
+      // t=100.5 允许全 Perfect，t>=101 生成全 CP，100.5<t<101 钳位到至少 1 Perfect/1 CP。
+      const ap = apJudgeMatrix(alloc, achv)
+      if (ap) {
+        for (const k of Object.keys(alloc)) {
+          next[k].CriticalPerfect = ap[k].CriticalPerfect
+          next[k].Perfect = ap[k].Perfect
         }
+      } else {
+        for (const k of Object.keys(alloc)) next[k].CriticalPerfect = alloc[k]
       }
     } else {
       // FC / FC+ / 无：用「Great 数量」表达失分（达成率越低 Great 越多）
@@ -869,7 +861,7 @@ export default function UpsertPage() {
     if (achv != null && achv > 0 && judgeTotal > 0 && missTotal === judgeTotal) {
       errs.push('判定全为 Miss 但达成率大于 0% —— 两者矛盾')
     }
-    if (achv != null && Math.abs(achv - 1010000) > 10 && judgeTotal > 0 && nonCpTotal === 0) {
+    if (achv != null && Math.abs(achv - 1010000) > 1 && judgeTotal > 0 && nonCpTotal === 0) {
       errs.push('判定全为 CriticalPerfect 但达成率不是 101% —— 两者矛盾，请反推或修正判定')
     }
 
@@ -1563,4 +1555,3 @@ export function NeedLogin({ title = '此页面', desc }) {
     </Alert>
   )
 }
-

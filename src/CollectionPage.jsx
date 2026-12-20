@@ -4,6 +4,7 @@ import { Alert, Button, MenuItem, Stack, TextField } from '@mui/material'
 import { DangerConfirm, JsonBox, NumField, Section, StatusChip } from './components.jsx'
 import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { useApp } from './store.jsx'
+import { useMountedRef } from './useMountedRef.js'
 
 const KINDS = [
   [1, '姓名框'],
@@ -44,10 +45,9 @@ export default function CollectionPage() {
   const submitSeqRef = React.useRef(0)
   const sessionRef = React.useRef(session)
   React.useEffect(() => { sessionRef.current = session }, [session])
-  const mountedRef = React.useRef(true)
+  const mountedRef = useMountedRef()
   // 卸载时作废在途 reload/submit 的落地
   React.useEffect(() => () => {
-    mountedRef.current = false
     reloadSeqRef.current += 1
     submitSeqRef.current += 1
   }, [])

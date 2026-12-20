@@ -93,8 +93,9 @@ export default function SnapshotPage() {
     if (seq === viewSeq.current) setSavedBusy(null)
   }
 
+  // MF-07：存档列表不受登录门控，挂载即加载；登录态变化时再刷新（savedSeq 防竞态）。
   React.useEffect(() => {
-    if (session?.logged_in) refreshSaved()
+    refreshSaved()
   }, [session?.logged_in])
 
   // 渲染期账号校验：账号切换后 effect 清理前的一帧也不展示旧账号会话快照

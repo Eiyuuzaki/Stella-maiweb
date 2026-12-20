@@ -40,18 +40,100 @@ export function normalize(url) {
   return s.replace(/\/+$/, '')
 }
 
+const PLACEHOLDER_BASE = 'http://placeholder.invalid/'
+
+function parseUrl(value, baseHref = PLACEHOLDER_BASE) {
+  try {
+    return new URL(value, baseHref)
+  } catch {
+    return null
+  }
+}
+
+function parseAbsoluteUrl(value) {
+  try {
+    return new URL(value)
+  } catch {
+    return null
+  }
+}
+
+// 仅允许根相对路径（单前导斜杠）；双斜杠是协议相对地址，不能当同源路径。
+function isRootRelative(value) {
+  return value.startsWith('/') && !value.startsWith('//')
+}
+
+// 统一按浏览器真实 URL 解析规则识别后端地址：
+// - 空串 / 根相对路径视为同源（relative=true）
+// - 只接受带 :// 的绝对 http(s) 地址，或 //host 的协议相对地址
+// - https:evil.com、javascript:... 等无 // 的伪协议 / 畸形值 valid=false；
+//   同时保留真实解析出的协议与 host，供外域判定 fail-closed。
+export function parseApiBase(base, baseHref = PLACEHOLDER_BASE) {
+  const value = String(base == null ? '' : base).trim()
+  const invalid = {
+    valid: false,
+    relative: false,
+    http: false,
+    protocol: '',
+    host: '',
+    hostname: '',
+    origin: '',
+    href: '',
+  }
+  if (!value) {
+    return { ...invalid, valid: true, relative: true, http: true }
+  }
+  const baseUrl = parseUrl(baseHref) || parseUrl(PLACEHOLDER_BASE)
+  if (isRootRelative(value) && !value.includes('\\')) {
+    const url = parseUrl(value, baseHref)
+    if (url && baseUrl && url.origin === baseUrl.origin) {
+      return {
+        valid: true,
+        relative: true,
+        http: url.protocol === 'http:' || url.protocol === 'https:',
+        protocol: url.protocol,
+        host: '',
+        hostname: '',
+        origin: url.origin,
+        href: url.href,
+      }
+    }
+    return invalid
+  }
+
+  const explicit = /^[a-z][a-z\d+.-]*:\/\//i.test(value)
+    || (value.startsWith('//') && !value.startsWith('///'))
+  const schemeOrUrl = /^[a-z][a-z\d+.-]*:/i.test(value)
+    ? parseAbsoluteUrl(value)
+    : null
+  const url = schemeOrUrl || parseUrl(value, baseHref)
+  if (!url) return invalid
+  const http = url.protocol === 'http:' || url.protocol === 'https:'
+  const valid = explicit && !value.includes('\\') && http && Boolean(url.host)
+  return {
+    valid,
+    relative: false,
+    http,
+    protocol: url.protocol,
+    host: url.host,
+    hostname: url.hostname,
+    origin: url.origin,
+    href: url.href,
+  }
+}
+
 export function hostOf(base) {
   const value = String(base == null ? '' : base).trim()
   if (!value) return ''
+  if (isRootRelative(value) && !value.includes('\\')) return ''
 
-  try {
-    const url = /^[a-z][a-z\d+.-]*:\/\//i.test(value)
-      ? new URL(value)
-      : new URL(value.startsWith('//') ? value : `//${value}`, 'http://placeholder.invalid')
-    return url.host
-  } catch {
-    return ''
-  }
+  const schemePrefixed = /^[a-z][a-z\d+.-]*:/i.test(value)
+  const url = schemePrefixed ? parseAbsoluteUrl(value) : parseUrl(value, PLACEHOLDER_BASE)
+  if (!url) return ''
+  // 无协议/无 // 的普通字符串会被解析到占位主机，不能把它当成有效后端地址。
+  const explicit = /^[a-z][a-z\d+.-]*:\/\//i.test(value) || value.startsWith('//')
+  if (!schemePrefixed && !explicit && url.host === 'placeholder.invalid') return ''
+  return url.host
 }
 
 export function isLoopbackHost(hostname) {
@@ -72,8 +154,9 @@ export function isLoopbackHost(hostname) {
 function usable(url) {
   const n = normalize(url)
   if (!n) return ''
-  // "/" 或 "//" 这种：去掉尾斜杠后是空的，已经是 ''；纯 "//host" 保留
-  return n
+  // 只放行可解析为 http(s) 绝对地址 / 协议相对地址 / 根相对路径的值；
+  // 畸形伪协议（https:evil.com、javascript:...）在这里直接拦截，绝不透传给 fetch。
+  return parseApiBase(n).valid ? n : ''
 }
 
 export function resolveApiBase({ search = '', storage = null, envBase = '' } = {}) {

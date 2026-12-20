@@ -12,6 +12,7 @@ import { useApp } from './store.jsx'
 import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { Section, JsonBox, NumField, DangerConfirm, StatusChip } from './components.jsx'
 import { NeedLogin } from './UpsertPage.jsx'
+import { useMountedRef } from './useMountedRef.js'
 
 const TICKETS = [
   { id: 2, name: '2倍チケット', credit: 1 },
@@ -34,10 +35,8 @@ export default function ChargePage() {
   const [buyBinding, setBuyBinding] = React.useState(null)
   const [useBinding, setUseBinding] = React.useState(null)
   const requestSeq = React.useRef(0)
-  const mountedRef = React.useRef(true)
+  const mountedRef = useMountedRef()
   const currentUserId = React.useRef(session?.logged_in ? session?.user_id : null)
-
-  React.useEffect(() => () => { mountedRef.current = false }, [])
 
   // 数据按账号归属渲染：切换账号后 effect 清理前的一帧也不展示旧账号票券
   const chargesOwnerOk = charges?.__owner === (session?.logged_in ? session?.user_id : null)

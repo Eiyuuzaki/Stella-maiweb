@@ -5,7 +5,7 @@ import { NumField, Section } from './components.jsx'
 import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { useApp } from './store.jsx'
 import { CHART_LEVELS, VERSIONS, chartsForVersion, versionLogo } from './versionCharts.js'
-import { judgesForDx, randomDxForStar } from './dxStars.js'
+import { apPerfectCount, judgesForDx, starOfDx } from './dxStars.js'
 import { ensureNotifyPermission, pushNotify } from './notify.js'
 import { aggregateJudges, badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
 
@@ -60,12 +60,13 @@ function zeroJudges(notes, type) {
   }))
 }
 
-function Choice({ label, selected, onClick }) {
+function Choice({ label, selected, onClick, disabled = false }) {
   return (
     <Box
-      component="button" type="button" onClick={onClick}
+      component="button" type="button" onClick={onClick} disabled={disabled}
       sx={{
-        px: 1.5, height: 36, borderRadius: '999px', cursor: 'pointer',
+        px: 1.5, height: 36, borderRadius: '999px',
+        cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.45 : 1,
         border: '1px solid', borderColor: selected ? 'primary.main' : 'outlineVariant',
         bgcolor: selected ? 'primary.main' : 'transparent',
         color: selected ? 'primary.contrastText' : 'text.primary', font: 'inherit',
@@ -137,6 +138,13 @@ function effectiveComboStatus(target, combo, zero) {
   return Math.min(Math.max(0, Math.trunc(Number(combo) || 0)), 3)
 }
 
+// 达成率是判定与 DX 的唯一真源（B3）：星级选择不参与推导；
+// 给 planRow 的非 AP 分支一个与达成率一致的 DX 上限占位，AP 区间由达成率直接重算。
+function dxFromAchievement(total) {
+  const n = Number(total) || 0
+  return n > 0 ? n * 2 - 1 : 0
+}
+
 function planRow(chart, { target, dx, combo, sync, zero }) {
   // 达成率量化到 4 位小数：提交整数 achievement 与 rank/is_clear/徽章派生统一口径，
   // 避免 79.99996 提交 800000 却 is_clear=false 这类量化不一致（6666api DS1214 核对）
@@ -145,10 +153,7 @@ function planRow(chart, { target, dx, combo, sync, zero }) {
   let d = zero ? 0 : Math.min(theory, Math.max(0, Math.trunc(Number(dx) || 0)))
   if (!zero && t >= 101) d = theory
   if (!zero && t >= 100.5 && t < 101) {
-    const perfects = Math.min(chart.total, Math.max(
-      1,
-      Math.round(chart.total * (101 - t) * 2),
-    ))
+    const perfects = apPerfectCount(chart.total, t) ?? 0
     d = theory - perfects
   } else if (!zero && t < 100.5 && chart.total > 0) {
     d = Math.min(d, Math.max(0, chart.total * 2 - 1))
@@ -438,14 +443,14 @@ export default function VersionPresetPage() {
     const anomaly = anomalyReason(row)
     const zero = zeroOut || onlyAnomaly
     const target = zero ? 0 : randomAchievement(clampedMin, clampedMax)
-    const dx = zero ? 0 : randomDxForStar(stars, chart.total)
+    const dx = zero ? 0 : dxFromAchievement(chart.total)
     const stored = existing.get(key)
     let action = zero || overwrite || stored == null || stored < Math.round(target * 10000) ? '上传' : '跳过'
     if (onlyAnomaly) action = anomaly ? '上传' : '跳过'
     return { ...chart, target, dx, action, stored, anomaly }
     // 随机值只在筛选或分数范围变化时重新生成，普通重绘不能改变它。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [versionId, type, level, clampedMin, clampedMax, stars, existing, existingRows, overwrite, zeroOut, onlyAnomaly])
+  }), [versionId, type, level, clampedMin, clampedMax, existing, existingRows, overwrite, zeroOut, onlyAnomaly])
 
   const preview = React.useMemo(() => baseRows.map((row) => ({
     ...planRow(row, { target: row.target, dx: row.dx, combo, sync, zero: zeroOut || onlyAnomaly }),
@@ -459,6 +464,18 @@ export default function VersionPresetPage() {
   const uploadCount = uploads.length
   const invalidUploads = uploads.filter((row) => row.errors.length > 0)
   const canSubmit = snapshotReady && uploadCount > 0 && invalidUploads.length === 0
+  // B3：达成率决定判定与 DX 星级。由实际生成的 DX 反推星级，
+  // 与达成率结果冲突的星级选项禁用并给出提示，不再保留“选 5★ 实际 0★”的假控件。
+  const derivedStarRows = uploads.length ? uploads : preview
+  const derivedStars = Array.from(new Set(derivedStarRows.map((row) => starOfDx(row.dx, row.total))))
+    .sort((a, b) => a - b)
+  const starConflictFor = (star) => derivedStarRows.some((row) => starOfDx(row.dx, row.total) !== star)
+  const selectedStarConflict = starConflictFor(stars)
+  const derivedStarText = derivedStars.length === 0
+    ? '—'
+    : derivedStars.length === 1
+      ? `${derivedStars[0]}★`
+      : `${derivedStars[0]}★–${derivedStars[derivedStars.length - 1]}★`
   const pendingCount = queue.filter((task) => task.status === 'pending').length
   // 单曲/单版本立即上传（不走队列）
   async function startUpload() {
@@ -592,7 +609,7 @@ export default function VersionPresetPage() {
         }
         rows.push(planRow(chart, {
           target,
-          dx: zero ? 0 : randomDxForStar(task.stars, chart.total),
+          dx: zero ? 0 : dxFromAchievement(chart.total),
           combo: task.combo,
           sync: task.sync,
           zero,
@@ -804,10 +821,30 @@ export default function VersionPresetPage() {
             ))}
           </Stack>
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-            {STARS.map((star) => (
-              <Choice key={star} label={`${star} 星`} selected={stars === star} onClick={() => setStars(star)} />
-            ))}
+            {STARS.map((star) => {
+              const conflict = starConflictFor(star)
+              return (
+                <Choice
+                  key={star}
+                  label={`${star} 星`}
+                  selected={stars === star}
+                  disabled={conflict}
+                  onClick={() => { if (!conflict) setStars(star) }}
+                />
+              )
+            })}
           </Stack>
+          {selectedStarConflict ? (
+            <Alert severity="warning" sx={{ py: 0.5 }}>
+              <Typography sx={{ fontSize: 13 }}>
+                {`达成率决定判定与 DX 星级：当前达成率算出的实际星级为 ${derivedStarText}，与所选 ${stars}★ 冲突 —— 已禁用冲突的星级选择。`}
+              </Typography>
+            </Alert>
+          ) : derivedStars.length > 0 && (
+            <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
+              {`达成率决定判定与 DX 星级：当前实际为 ${derivedStarText}（与所选一致）。`}
+            </Typography>
+          )}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
             <Choice label="覆盖模式" selected={overwrite} onClick={() => setOverwrite(!overwrite)} />
             <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
@@ -912,7 +949,7 @@ export default function VersionPresetPage() {
                 <Box component="img" src={versionLogo(task.versionId)} alt="" sx={{ height: 30, maxWidth: 56, objectFit: 'contain' }} />
                 <Box sx={{ flex: 1, minWidth: 0 }}>
                   <Typography sx={{ fontSize: 14, fontWeight: 600, noWrap: true }}>
-                    {`${index + 1}. ${task.versionTitle} · ${task.typeLabel} · ${task.levelLabel} · ★${task.stars}`}
+                    {`${index + 1}. ${task.versionTitle} · ${task.typeLabel} · ${task.levelLabel} · 星级随达成率`}
                   </Typography>
                   <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>
                     {`${task.minAchievement}–${task.maxAchievement}% · 约 ${task.estBatches} 局 · ${task.onlyAnomaly ? '只清异常' : task.zeroOut ? '归零' : task.overwrite ? '覆盖' : '普通'} · ${COMBOS[task.combo] ?? ''}/${SYNCS[task.sync] ?? ''}`}

@@ -569,7 +569,11 @@ async function handleRequest(req, res) {
 
       if (pct >= 100.5) {
         // AP 区间按聚合 CP 比例计算 Perfect 数，并按音符物量分配（包含 Break）。
-        const perfectTotal = Math.min(total, Math.max(1, Math.round(total * (101 - pct) * 2)))
+        // 100.5 < pct < 101 且 total>=2 时钳位在 [1, total-1]：至少 1 个 Perfect、至少 1 个 CP。
+        let perfectTotal = Math.min(total, Math.max(1, Math.round(total * (101 - pct) * 2)))
+        if (pct > 100.5 && total >= 2) {
+          perfectTotal = Math.min(total - 1, Math.max(1, perfectTotal))
+        }
         const allocation = allocate(perfectTotal, body.counts)
         for (const key of keys) {
           matrix[key].Perfect = allocation[key]
@@ -623,14 +627,26 @@ async function handleRequest(req, res) {
       return false
     }
 
+    const countCriticalPerfect = (matrix) => keys.reduce((sum, key) => (
+      sum + matrix[key].CriticalPerfect
+    ), 0)
+
+    // 候选行扰动（CP→Perfect）必须保持达成率自洽：
+    // 101% 只允许全 CP；100.5% < pct < 101% 至少保留 1 个 CP（否则变全 Perfect）。
+    const safeMoveOneToPerfect = (matrix, key) => {
+      if (pct >= 101) return false
+      if (pct > 100.5 && countCriticalPerfect(matrix) <= 1) return false
+      return moveOneToPerfect(matrix, key)
+    }
+
     const baseMatrix = makeMatrix()
     const rows = Array.from({ length: Math.min(limit, 3) }, (_, index) => {
       const judgeMatrix = Object.fromEntries(keys.map((key) => [
         key,
         { ...baseMatrix[key] },
       ]))
-      if (index >= 1) moveOneToPerfect(judgeMatrix, 'tap')
-      if (index >= 2) moveOneToPerfect(judgeMatrix, 'hold')
+      if (index >= 1) safeMoveOneToPerfect(judgeMatrix, 'tap')
+      if (index >= 2) safeMoveOneToPerfect(judgeMatrix, 'hold')
       const dxOf = (m) => keys.reduce((s, k) => s
         + m[k].CriticalPerfect * 3 + m[k].Perfect * 2 + m[k].Great * 1, 0)
       return {
