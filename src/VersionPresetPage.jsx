@@ -797,9 +797,11 @@ export default function VersionPresetPage() {
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
             <Choice label="归零（伪清除）" selected={zeroOut} onClick={toggleZeroOut} />
             <Typography sx={{ fontSize: 13, color: zeroOut ? 'error.main' : 'text.secondary' }}>
-              {zeroOut
-                ? '⚠️ 全部谱面将以 0 分覆盖：记录仍在、游戏里显示 0.0000% D，不可撤销'
-                : '把本难度的所有成绩清零（伪删除，记录不会消失）'}
+              {onlyAnomaly
+                ? '「只清异常」已开启：仅归零异常成绩，不动正常成绩（见下方说明）'
+                : zeroOut
+                  ? '⚠️ 全部谱面将以 0 分覆盖：记录仍在、游戏里显示 0.0000% D，不可撤销'
+                  : '把本难度的所有成绩清零（伪删除，记录不会消失）'}
             </Typography>
           </Stack>
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
@@ -811,7 +813,11 @@ export default function VersionPresetPage() {
             <Typography sx={{ fontSize: 13, color: anomalyCount ? 'warning.main' : 'text.secondary' }}>
               {anomalyCount === 0
                 ? (session?.logged_in
-                  ? (snapshotReady ? '本难度没有检测到异常成绩' : '快照未就绪，异常扫描待快照')
+                  ? (snapshotReady
+                    ? '本难度没有检测到异常成绩'
+                    : snapshotStatus === 'error'
+                      ? '快照读取失败，无法扫描异常（见上方提示）'
+                      : '快照未就绪，异常扫描待快照')
                   : '登录后扫描本难度的异常成绩')
                 : `检测到 ${anomalyCount} 首异常：只归零这些，你自己打过的正常成绩不动`}
             </Typography>
