@@ -8,7 +8,7 @@ import {
 } from '@mui/material'
 import LockOpenIcon from '@mui/icons-material/LockOpen'
 import { useApp } from './store.jsx'
-import { api } from './api.js'
+import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip } from './components.jsx'
 import { NeedLogin } from './UpsertPage.jsx'
 
@@ -92,6 +92,8 @@ export default function UnlockPage() {
 
   async function run(send, params) {
     if (inFlightRef.current) return
+    // 预检不经 DangerConfirm：?api= 指向第三方时先确认目标
+    if (!send && API_QUERY_FOREIGN && !(await confirmForeignApi('预检（不发包）'))) return
     inFlightRef.current = true
     try {
       const paramsKey = JSON.stringify(params)

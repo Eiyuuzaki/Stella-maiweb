@@ -9,7 +9,7 @@ import ConfirmationNumberIcon from '@mui/icons-material/ConfirmationNumber'
 import RemoveCircleIcon from '@mui/icons-material/RemoveCircle'
 import RefreshIcon from '@mui/icons-material/Refresh'
 import { useApp } from './store.jsx'
-import { api } from './api.js'
+import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { Section, JsonBox, NumField, DangerConfirm, StatusChip } from './components.jsx'
 import { NeedLogin } from './UpsertPage.jsx'
 
@@ -95,6 +95,8 @@ export default function ChargePage() {
       notify('error', '请先登录后再操作。')
       return
     }
+    // 预检不经 DangerConfirm：?api= 指向第三方时先确认目标
+    if (!send && API_QUERY_FOREIGN && !(await confirmForeignApi('预检（不发包）'))) return
     const userId = binding?.user_id ?? session?.user_id
     const targetChargeId = binding?.chargeId ?? Number(chargeId)
     if (!loginStillMatches(userId)) return
@@ -115,6 +117,8 @@ export default function ChargePage() {
       notify('error', '请先登录后再操作。')
       return
     }
+    // 预检不经 DangerConfirm：?api= 指向第三方时先确认目标
+    if (!send && API_QUERY_FOREIGN && !(await confirmForeignApi('预检（不发包）'))) return
     const userId = binding?.user_id ?? session?.user_id
     const targetTicketId = binding?.ticketId ?? ticketId
     const targetChargeId = binding?.chargeId ?? (targetTicketId === '' ? held[0]?.chargeId : Number(targetTicketId))

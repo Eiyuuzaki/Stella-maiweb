@@ -2,7 +2,7 @@
 import React from 'react'
 import { Alert, Button, MenuItem, Stack, TextField } from '@mui/material'
 import { DangerConfirm, JsonBox, NumField, Section, StatusChip } from './components.jsx'
-import { api } from './api.js'
+import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { useApp } from './store.jsx'
 
 const KINDS = [
@@ -85,6 +85,8 @@ export default function CollectionPage() {
   }, [session?.user_id, loggedIn])
 
   async function submit(send, binding) {
+    // 预检不经 DangerConfirm：?api= 指向第三方时先确认目标
+    if (!send && API_QUERY_FOREIGN && !(await confirmForeignApi('预检（不发包）'))) return
     // MF-08 / SF-26：提交入口再次校验登录、账号绑定及基线状态。
     if (!sessionRef.current?.logged_in || binding?.user_id !== sessionRef.current?.user_id) {
       notify('error', '登录状态或账号已变化，请重新操作')

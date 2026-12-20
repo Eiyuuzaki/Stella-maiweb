@@ -10,7 +10,7 @@ import QrCodeIcon from '@mui/icons-material/QrCode'
 import AutoModeIcon from '@mui/icons-material/AutoMode'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import { useApp } from './store.jsx'
-import { api } from './api.js'
+import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { dxForStar } from './dxStars.js'
 import { aggregateJudges, badgeJudgeErrors, achievementJudgeErrors } from './scoreValidate.js'
 import {
@@ -845,6 +845,8 @@ export default function UpsertPage() {
     if (runLock.current) return
     runLock.current = true
     try {
+      // 预检不经 DangerConfirm：?api= 指向第三方时同样先确认目标（真实上传由 DangerConfirm 把关）
+      if (!send && API_QUERY_FOREIGN && !(await confirmForeignApi('预检（不发包）'))) return
       // ★ 前端先拦：字段非法直接报错，不发请求
       const errs = validateForm()
       if (errs.length) {

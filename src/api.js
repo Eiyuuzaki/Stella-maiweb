@@ -35,7 +35,12 @@ function hostnameOfHost(host) {
 export const API_QUERY_FOREIGN = Boolean(
   API_SOURCE === 'query' &&
   API_HOST &&
-  !isLoopbackHost(hostnameOfHost(API_HOST)) &&
+  // loopback 仅在页面本身也是 loopback 时豁免：非本机页面被 ?api= 指向本机服务同样要确认
+  !(
+    isLoopbackHost(hostnameOfHost(API_HOST)) &&
+    typeof location !== 'undefined' &&
+    isLoopbackHost(location.hostname)
+  ) &&
   (
     typeof location === 'undefined' ||
     API_HOST !== location.host
@@ -70,7 +75,8 @@ export function clearQueryApi() {
 
   const url = new URL(location.href)
   url.searchParams.delete('api')
-  location.assign(url.toString())
+  // replace 而非 assign：不给历史栈留下带 ?api= 的旧地址，回退不会切回旧后端
+  location.replace(url.toString())
 }
 
 export function setApiBase(url) {
@@ -251,7 +257,7 @@ export const api = {
     }),
 
   upsert: (payload) => req('/upsert', { method: 'POST', body: payload, timeoutMs: 120000 }),
-  verifyPlays: (plays, userId) => req('/upsert/verify', { method: 'POST', body: { plays, user_id: userId || 0 } }),
+  verifyPlays: (plays, userId) => req('/upsert/verify', { method: 'POST', body: { plays, user_id: userId || 0 }, timeoutMs: 120000 }),
   batchProgress: () => req('/batch/progress'),
   updateBatchProgress: (progress) => req('/batch/progress', { method: 'POST', body: progress }),
   unlock: (payload) => req('/unlock', { method: 'POST', body: payload, timeoutMs: 120000 }),

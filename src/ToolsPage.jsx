@@ -8,7 +8,7 @@ import SwapHorizIcon from '@mui/icons-material/SwapHoriz'
 import DownloadIcon from '@mui/icons-material/Download'
 import SearchIcon from '@mui/icons-material/Search'
 import { useApp } from './store.jsx'
-import { api, fmtSize } from './api.js'
+import { api, fmtSize, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import { Section, JsonBox, NumField, TextField2, Toggle, DangerConfirm, StatusChip } from './components.jsx'
 
 export default function ToolsPage() {
@@ -119,6 +119,8 @@ function ReincarnateSection({ session, busy, act, notify }) {
 
   async function run(send, suppliedParams) {
     if (inFlightRef.current) return
+    // plan 预检不经 DangerConfirm：?api= 指向第三方时先确认目标
+    if (!send && API_QUERY_FOREIGN && !(await confirmForeignApi('迁移计划预检'))) return
     let params = suppliedParams
     if (!params) {
       const built = buildReincParams()
@@ -416,6 +418,8 @@ function DeliverySection({ busy, act, notify }) {
     const indexes = [...picked].sort()
     const summaryParams = { listParams, indexes, out: cleanOutDir || null }
     const summaryKey = JSON.stringify(summaryParams)
+    // 下载请求携带 keychip：?api= 指向第三方时先确认目标
+    if (API_QUERY_FOREIGN && !(await confirmForeignApi('下载投递包'))) return
     inFlightRef.current = true
     try {
       const out = await act(

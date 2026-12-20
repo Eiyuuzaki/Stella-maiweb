@@ -68,7 +68,8 @@ export function AppProvider({ children }) {
     try {
       const s = await api.status()
       if (seq !== statusSeq.current) return
-      setSession(s.session)
+      // req 已对 ok===false 抛业务错误；这里再防响应形状异常时把 session 置成 undefined
+      setSession(s && typeof s === 'object' ? (s.session ?? null) : null)
     } catch (e) {
       if (seq !== statusSeq.current) return
       // network 类错误会由 BackendPanel 的常驻诊断展示，不在这里弹 toast 轰炸

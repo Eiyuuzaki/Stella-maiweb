@@ -59,6 +59,7 @@ export function isLoopbackHost(hostname) {
   if (value.startsWith('[') && value.endsWith(']')) {
     value = value.slice(1, -1)
   }
+  if (value.endsWith('.')) value = value.slice(0, -1)
 
   return value === 'localhost' ||
     value === '127.0.0.1' ||

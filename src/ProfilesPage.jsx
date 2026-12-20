@@ -18,7 +18,7 @@ import FileUploadIcon from '@mui/icons-material/FileUpload'
 import TravelExploreIcon from '@mui/icons-material/TravelExplore'
 import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import { useApp } from './store.jsx'
-import { api } from './api.js'
+import { api, API_QUERY_FOREIGN, confirmForeignApi } from './api.js'
 import {
   Section, JsonBox, NumField, TextField2, StatusChip, DangerConfirm,
 } from './components.jsx'
@@ -240,6 +240,8 @@ export default function ProfilesPage() {
       notify('error', '先填 CLIENT_ID（或完整 Keychip）')
       return
     }
+    // 反查会把 CLIENT_ID/Keychip 发给后端：?api= 指向第三方时先确认目标
+    if (API_QUERY_FOREIGN && !(await confirmForeignApi('Authv1 反查'))) return
     inFlightRef.current = true
     try {
       const out = await act(() => api.authv1(kc), { refresh: false })
